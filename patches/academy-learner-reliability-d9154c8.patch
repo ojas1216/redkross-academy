@@ -1,0 +1,500 @@
+diff --git a/api/_crypto.js b/api/_crypto.js
+index 68f99c5..06efd4a 100644
+--- a/api/_crypto.js
++++ b/api/_crypto.js
+@@ -87,33 +87,3 @@ export function verifyCredentialSignature(cred) {
+ export function newVerificationId() {
+   return `RK-A-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+ }
+-
+-
+-// ---------------------------------------------------------------------------
+-// Signed, expiring certificate-PDF download links (sent in the certificate e-mail).
+-// Key is derived from the credential signing secret with a fixed label, so a download
+-// token can never be confused with a credential signature (domain separation).
+-const DOWNLOAD_TTL_DAYS = 365;
+-function downloadKey() {
+-  const secret = process.env.CREDENTIAL_SIGNING_SECRET;
+-  if (typeof secret !== 'string' || secret.length < 32) return null;
+-  return crypto.createHmac('sha256', secret).update('redkross-certificate-pdf-download-v1').digest();
+-}
+-
+-export function certificateDownloadToken(cred, now = Date.now()) {
+-  const key = downloadKey();
+-  if (!key || !cred?.id || !cred?.verification_id) return null;
+-  const exp = Math.floor(now / 1000) + DOWNLOAD_TTL_DAYS * 86400;
+-  const sig = crypto.createHmac('sha256', key).update(`${cred.id}|${String(cred.verification_id).toUpperCase()}|${exp}`).digest('hex');
+-  return { exp, sig };
+-}
+-
+-export function verifyCertificateDownloadToken(cred, exp, sig, now = Date.now()) {
+-  const key = downloadKey();
+-  const e = Number(exp);
+-  if (!key || !Number.isInteger(e) || typeof sig !== 'string' || !/^[0-9a-f]{64}$/.test(sig)) return false;
+-  const nowS = Math.floor(now / 1000);
+-  if (e < nowS || e > nowS + (DOWNLOAD_TTL_DAYS + 1) * 86400) return false;
+-  const expected = crypto.createHmac('sha256', key).update(`${cred.id}|${String(cred.verification_id).toUpperCase()}|${e}`).digest();
+-  return crypto.timingSafeEqual(Buffer.from(sig, 'hex'), expected);
+-}
+diff --git a/api/_lib/certificateDelivery.js b/api/_lib/certificateDelivery.js
+index 67e7268..35f6091 100644
+--- a/api/_lib/certificateDelivery.js
++++ b/api/_lib/certificateDelivery.js
+@@ -20,7 +20,7 @@ import { sql } from '../_db.js';
+ import { sendMail, mailConfigured, mailcowEnabled, mailcowRelayStatus, isEmail, escapeHtml, addressOf } from '../_mail.js';
+ import { publicBaseUrl } from './learning.js';
+ import { renderCertificatePdf } from './certificatePdf.js';
+-import { verifyCredentialSignature, certificateDownloadToken } from '../_crypto.js';
++import { verifyCredentialSignature } from '../_crypto.js';
+ 
+ export const MAX_ATTEMPTS = 6;
+ const STALE_CLAIM_MIN = 15;
+@@ -76,19 +76,10 @@ async function finish(credentialId, { sent, id, reason, from, fallback }, attemp
+ 
+ const longDate = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+ 
+-/** Signed, expiring link that downloads the PDF without signing in (GET /api/verify?format=pdf). */
+-export function certificateDownloadUrl(cred) {
+-  const token = certificateDownloadToken(cred);
+-  if (!token) return null;
+-  const q = new URLSearchParams({ id: cred.verification_id, format: 'pdf', exp: String(token.exp), sig: token.sig });
+-  return `${publicBaseUrl()}/api/verify?${q}`;
+-}
+-
+-export function certificateMail(cred, { attached, downloadUrl = certificateDownloadUrl(cred) }) {
++export function certificateMail(cred, { attached }) {
+   const base = publicBaseUrl();
+   const verifyUrl = cred.verification_url || `${base}/verify/${cred.verification_id}`;
+   const profileUrl = `${base}/student/profile`;
+-  const mainUrl = downloadUrl || profileUrl;
+   const e = escapeHtml;
+   const completed = cred.completed_at ? longDate.format(new Date(cred.completed_at)) : '';
+   const html = `<!doctype html><html><body style="margin:0;background:#f6f3ee;font-family:Helvetica,Arial,sans-serif;color:#1f2937">
+@@ -97,8 +88,8 @@ export function certificateMail(cred, { attached, downloadUrl = certificateDownl
+ <tr><td style="padding:28px 32px 6px;font-size:13px;font-weight:bold;letter-spacing:.08em;color:#8d101d">REDKROSS ACADEMY</td></tr>
+ <tr><td style="padding:0 32px;font-size:22px;font-weight:bold;color:#111827">Congratulations, ${e(cred.student_name)}!</td></tr>
+ <tr><td style="padding:14px 32px 0;font-size:15px;line-height:1.6">You have successfully completed <strong>${e(cred.course_title)}</strong>${completed ? ` on ${e(completed)}` : ''}. Your Certificate of Completion is ready.</td></tr>
+-<tr><td style="padding:20px 32px 4px"><a href="${e(mainUrl)}" style="display:inline-block;background:#8d101d;color:#ffffff;text-decoration:none;font-weight:bold;font-size:16px;padding:14px 26px;border-radius:8px">&#11015; Download your certificate (PDF)</a></td></tr>
+-<tr><td style="padding:6px 32px 0;font-size:12px;line-height:1.6;color:#6b7280">${attached ? 'The PDF is also attached to this e-mail. ' : ''}If the button doesn't work, copy this link into your browser:<br><a href="${e(mainUrl)}" style="color:#8d101d;word-break:break-all">${e(mainUrl)}</a></td></tr>
++<tr><td style="padding:20px 32px 4px"><a href="${e(profileUrl)}" style="display:inline-block;background:#8d101d;color:#ffffff;text-decoration:none;font-weight:bold;font-size:16px;padding:14px 26px;border-radius:8px">&#11015; Sign in to download your certificate</a></td></tr>
++<tr><td style="padding:6px 32px 0;font-size:12px;line-height:1.6;color:#6b7280">${attached ? 'The PDF is also attached to this e-mail. ' : ''}If the button doesn't work, copy this link into your browser:<br><a href="${e(profileUrl)}" style="color:#8d101d;word-break:break-all">${e(profileUrl)}</a></td></tr>
+ <tr><td style="padding:16px 32px 0"><table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;background:#fbf9f4;border:1px solid #eadfcf;border-radius:8px">
+ <tr><td style="padding:12px 16px;font-size:13px;line-height:1.7;color:#374151">
+ <strong>Credential:</strong> ${e(cred.credential_title || cred.course_title)}<br>
+@@ -112,7 +103,7 @@ export function certificateMail(cred, { attached, downloadUrl = certificateDownl
+   const text = [
+     `Congratulations, ${cred.student_name}!`, '',
+     `You have successfully completed ${cred.course_title}${completed ? ` on ${completed}` : ''}. Your Certificate of Completion is ready.`, '',
+-    `Download your certificate (PDF): ${mainUrl}`,
++    `Sign in to download your certificate: ${profileUrl}`,
+     ...(attached ? ['The PDF is also attached to this e-mail.'] : []), '',
+     `Credential: ${cred.credential_title || cred.course_title}`,
+     `Credential ID: ${cred.verification_id}`,
+diff --git a/api/assessment.js b/api/assessment.js
+index 908002c..a7a070c 100644
+--- a/api/assessment.js
++++ b/api/assessment.js
+@@ -4,6 +4,7 @@
+  *   GET  ?course_id=...                         learner's assessment status for a course
+  *   POST { action:'start',   course_id, quiz_id } -> session + questions (no answers)
+  *   POST { action:'submit',  session_id, answers:{questionId: optionId} } -> graded result
++ *   POST { action:'claim_certificate', course_id } -> credential for a recorded final pass
+  *   POST { action:'forfeit', session_id, reason }  (proctoring strike 3: attempt void + 24h lock)
+  *   POST { action:'reopen',  course_id, quiz_id, request_id }  spend Academy tokens to reopen a
+  *        locked quiz now: one attempt, stricter and harder each time (api/_lib/examPolicy.js)
+@@ -289,6 +290,36 @@ async function retryFinalCredential(ctx, session, res) {
+   return json(res, { error: 'SESSION_CLOSED', status: session.status }, 409);
+ }
+ 
++async function claimCertificate(ctx, body, res) {
++  const spec = await getCourseSpec(String(body.course_id || ''));
++  if (!spec?.final?.id) return json(res, { error: 'Unknown course' }, 404);
++
++  const existing = await findCourseCredential(ctx.user.id, spec.id);
++  if (existing) {
++    if (existing.status !== 'Active') {
++      return json(res, { error: 'This certificate is inactive. Contact Academy support.' }, 409);
++    }
++    return json(res, { credential: publicCredential(existing) });
++  }
++
++  const [pass] = await sql`
++    SELECT p.score_percentage, p.session_id
++    FROM assessment_passes p
++    JOIN assessment_sessions s ON s.id = p.session_id AND s.user_id = p.user_id
++      AND s.course_id = p.course_id AND s.quiz_id = p.quiz_id
++    WHERE p.user_id = ${ctx.user.id} AND p.course_id = ${spec.id} AND p.quiz_id = ${spec.final.id}
++      AND s.kind = 'final' AND s.status = 'submitted' AND s.is_passed
++  `;
++  if (!pass) return json(res, { error: 'A recorded final pass is required.' }, 409);
++  const access = await checkCourseAccess(ctx, spec.id);
++  const eligibility = await finalEligibility(ctx.user.id, spec, await passedQuizIds(ctx.user.id, spec.id));
++  if (!access.allowed || !eligibility.eligible) {
++    return json(res, { error: 'Your certificate requires Academy review. Contact support.' }, 403);
++  }
++  const { credential } = await issueCredential(ctx.user, spec, pass.score_percentage, pass.session_id);
++  return json(res, { credential: publicCredential(credential) });
++}
++
+ async function submit(ctx, body, res) {
+   const session = await loadOwnSession(ctx, body.session_id);
+   if (!session) return json(res, { error: 'Session not found' }, 404);
+@@ -354,7 +385,12 @@ async function submit(ctx, body, res) {
+   let credential = null;
+   if (passed) {
+     if (quiz.kind === 'final') {
+-      credential = (await issueCredential(ctx.user, spec, score, session.id)).credential;
++      try {
++        credential = (await issueCredential(ctx.user, spec, score, session.id)).credential;
++      } catch {
++        // The pass is already committed. Return the result and let the learner retry issuance.
++        console.error('[assessment] Certificate issuance failed after a recorded final pass');
++      }
+     }
+     window = { attempts_used: 0, locked_until: null };
+   } else {
+@@ -482,6 +518,7 @@ export default async function handler(req, res) {
+     const body = req.body || {};
+     if (body.action === 'start') return await start(ctx, body, res);
+     if (body.action === 'submit') return await submit(ctx, body, res);
++    if (body.action === 'claim_certificate') return await claimCertificate(ctx, body, res);
+     if (body.action === 'forfeit') return await forfeit(ctx, body, res);
+     if (body.action === 'reopen') return await reopen(ctx, body, res);
+     return json(res, { error: 'Unknown action' }, 400);
+diff --git a/api/verify.js b/api/verify.js
+index 491c4d1..a4d417e 100644
+--- a/api/verify.js
++++ b/api/verify.js
+@@ -1,6 +1,5 @@
+ import { sql, json, cors, serverError } from './_db.js';
+-import { verifyCredentialSignature, verifyCertificateDownloadToken } from './_crypto.js';
+-import { renderCertificatePdf } from './_lib/certificatePdf.js';
++import { verifyCredentialSignature } from './_crypto.js';
+ 
+ /**
+  * GET /api/verify?id=<verification id> - public credential verification.
+@@ -8,35 +7,7 @@ import { renderCertificatePdf } from './_lib/certificatePdf.js';
+  * Unsigned or tampered records are reported as NOT verified; signatures are never
+  * back-filled here, because that would make any row inserted into the table look
+  * authentic.
+- *
+- * GET /api/verify?id=<id>&format=pdf&exp=<unix>&sig=<hex> - the certificate PDF, for the
+- * signed, expiring link in the certificate e-mail (works without signing in). The token is
+- * bound to the credential's internal id + verification id; a bad/expired token gets 403.
+  */
+-async function sendCertificatePdf(req, res, raw) {
+-  const [cred] = await sql`SELECT * FROM credentials WHERE UPPER(verification_id) = UPPER(${raw}) LIMIT 1`;
+-  if (!cred || !verifyCertificateDownloadToken(cred, req.query?.exp, String(req.query?.sig || ''))) {
+-    return json(res, { error: 'This download link is invalid or has expired. Sign in to the Academy to download your certificate.' }, 403);
+-  }
+-  const proof = verifyCredentialSignature(cred);
+-  if (proof.reason === 'VERIFICATION_UNAVAILABLE') return json(res, { error: 'Certificate service is unavailable' }, 503);
+-  if (!proof.verified || String(cred.status) !== 'Active' || cred.template_version !== 'v1') {
+-    return json(res, { error: 'This certificate is not available for download.' }, 409);
+-  }
+-  try {
+-    const pdf = Buffer.from(await renderCertificatePdf(cred));
+-    res.setHeader('Content-Type', 'application/pdf');
+-    res.setHeader('Content-Disposition', `attachment; filename="RedKross_Certificate_${cred.verification_id}.pdf"`);
+-    res.setHeader('X-Content-Type-Options', 'nosniff');
+-    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+-    res.setHeader('Referrer-Policy', 'no-referrer');
+-    return res.status(200).send(pdf);
+-  } catch (error) {
+-    if (/^CERTIFICATE_/.test(error.code || '')) return json(res, { error: 'Academy support must review this certificate before download.' }, 422);
+-    throw error;
+-  }
+-}
+-
+ export default async function handler(req, res) {
+   res.setHeader('Cache-Control', 'no-store');
+   if (cors(req, res)) return;
+@@ -47,7 +18,12 @@ export default async function handler(req, res) {
+     if (!raw || raw.length > 64 || !/^[A-Za-z0-9_-]+$/.test(raw)) {
+       return json(res, { found: false, error: 'A valid verification ID is required' }, 400);
+     }
+-    if (req.query?.format === 'pdf') return await sendCertificatePdf(req, res, raw);
++    // Previously mailed PDF URLs should still lead learners to their certificates.
++    if (req.query?.format === 'pdf') {
++      res.setHeader('Location', '/student/profile');
++      res.setHeader('Referrer-Policy', 'no-referrer');
++      return res.status(303).end();
++    }
+ 
+     const rows = await sql`
+       SELECT verification_id, student_name, user_id, course_id, course_title, credential_title, credential_type, type, issue_date, grade_percentage, verification_url, status, digital_signature, course_duration, completed_at, template_version, replaces_credential_id FROM credentials WHERE UPPER(verification_id) = UPPER(${raw}) LIMIT 1
+diff --git a/src/pages/student/lesson-player/index.jsx b/src/pages/student/lesson-player/index.jsx
+index 671207e..5530c95 100644
+--- a/src/pages/student/lesson-player/index.jsx
++++ b/src/pages/student/lesson-player/index.jsx
+@@ -190,6 +190,7 @@ export default function LessonPlayerPage() {
+   const [assessmentState, setAssessmentState] = useState({ loading: false, error: null });
+   const [isSubmittingAssessment, setIsSubmittingAssessment] = useState(false);
+   const [issuedCredential, setIssuedCredential] = useState(null);
++  const [finalRecord, setFinalRecord] = useState(null);
+   const [, setLessonContentTick] = useState(0);
+   const [examTimeRemaining, setExamTimeRemaining] = useState(null);
+   const [attemptsStatus, setAttemptsStatus] = useState(() => {
+@@ -412,6 +413,7 @@ export default function LessonPlayerPage() {
+       const { ok, data } = await apiClient.getAssessmentStatus(course.id);
+       if (!ok) return null;
+       mockEngine.applyServerAssessmentStatus(enrolmentId, data);
++      setFinalRecord({ enrolmentId, passed: data.final_passed, credential: data.credential });
+       if (typeof data.academy_tokens === 'number') setAcademyTokens(data.academy_tokens);
+       const quizId = activeQuizIdRef.current;
+       // a locked quiz carries the paid-reopen offer; show it on page load too
+@@ -1060,6 +1062,7 @@ export default function LessonPlayerPage() {
+ 
+       if (activeUnit?.type === 'final_exam') {
+         setIssuedCredential(data.credential || null);
++        setFinalRecord({ enrolmentId, passed: true, credential: data.credential });
+         setCertRequestModalOpen(true);
+       } else {
+         const currentModIdx =
+@@ -1338,6 +1341,20 @@ export default function LessonPlayerPage() {
+               isSubmittingAssessment={isSubmittingAssessment}
+             />
+ 
++            {activeUnit?.type === 'final_exam' && !isExamActive &&
++              finalRecord?.enrolmentId === enrolmentId && finalRecord.passed && (
++                <button
++                  type="button"
++                  className="self-start rounded-lg border border-[#FF7A00]/40 px-4 py-2 text-sm font-bold text-[#FFA439]"
++                  onClick={() => {
++                    setIssuedCredential(finalRecord.credential || null);
++                    setCertRequestModalOpen(true);
++                  }}
++                >
++                  {finalRecord.credential ? 'View certificate' : 'Get your certificate'}
++                </button>
++              )}
++
+             {!isExamActive && lessonSyncError && (
+               <div role="alert" data-testid="lesson-sync-error" className="mx-4 mb-2 rounded-lg border border-amber-500/60 bg-[#1a1206] p-3 text-sm text-amber-100 flex flex-wrap items-center gap-3">
+                 <span><strong className="text-amber-300">Not saved to your account.</strong> {lessonSyncError.message} This lesson is marked complete in this browser only.</span>
+@@ -1425,6 +1442,10 @@ export default function LessonPlayerPage() {
+         enrolment={enrolment}
+         quizResult={quizResult}
+         credential={issuedCredential}
++        onCredentialIssued={(credential) => {
++          setIssuedCredential(credential);
++          setFinalRecord({ enrolmentId, passed: true, credential });
++        }}
+         certRequestSubmitted={certRequestSubmitted}
+         certCadetNotes={certCadetNotes}
+         setCertCadetNotes={setCertCadetNotes}
+diff --git a/src/pages/student/lesson-player/modals/CertificateRequestModal.jsx b/src/pages/student/lesson-player/modals/CertificateRequestModal.jsx
+index 7ac9890..c6e4676 100644
+--- a/src/pages/student/lesson-player/modals/CertificateRequestModal.jsx
++++ b/src/pages/student/lesson-player/modals/CertificateRequestModal.jsx
+@@ -5,12 +5,32 @@ import { apiClient } from '../../../../services/apiClient';
+ 
+ /**
+  * Shown after the final assessment is passed. The credential is issued and signed by
+- * the server at grading time (/api/assessment); this modal only presents it.
++ * the server at grading time. A learner with a recorded pass can retry issuance here.
+  */
+-export default function CertificateRequestModal({ isOpen, onClose, course, currentUser, quizResult, credential }) {
++export default function CertificateRequestModal({ isOpen, onClose, course, currentUser, quizResult, credential, onCredentialIssued }) {
+   const [downloading, setDownloading] = useState(false);
+   const [downloadError, setDownloadError] = useState('');
++  const [claiming, setClaiming] = useState(false);
++  const [claimError, setClaimError] = useState('');
+   if (!isOpen) return null;
++  const claim = async () => {
++    setClaiming(true);
++    setClaimError('');
++    try {
++      const { ok, status, data } = await apiClient.claimCertificate(course.id);
++      if (ok && data?.credential) {
++        onCredentialIssued(data.credential);
++      } else {
++        setClaimError(status === 403 || status === 409
++          ? 'Contact contact@redkross.org.in so Academy can review your certificate.'
++          : 'Your certificate could not be issued right now. Please try again.');
++      }
++    } catch {
++      setClaimError('Your certificate could not be issued right now. Please try again.');
++    } finally {
++      setClaiming(false);
++    }
++  };
+   const download = async () => {
+     setDownloading(true);
+     setDownloadError('');
+@@ -99,11 +119,17 @@ export default function CertificateRequestModal({ isOpen, onClose, course, curre
+           </div>
+         ) : (
+           <div className="space-y-4 text-sm text-[#E2D9CE]">
+-            <p>
+-              Your pass has been recorded. Your certificate will appear in your dashboard shortly; if it does not, contact
+-              support at contact@redkross.org.in with your registered email.
+-            </p>
+-            <div className="flex justify-end">
++            <p>Your final pass is saved. Request your certificate below.</p>
++            {claimError && <p role="alert" className="text-rose-300">{claimError}</p>}
++            <div className="flex flex-wrap justify-end gap-3">
++              <button
++                type="button"
++                onClick={claim}
++                disabled={claiming}
++                className="rounded-lg bg-[#FF7A00] px-4 py-2 font-bold text-[#071018] disabled:opacity-60"
++              >
++                {claiming ? 'Requesting certificate...' : 'Request certificate'}
++              </button>
+               <button
+                 type="button"
+                 onClick={onClose}
+diff --git a/src/services/apiClient.js b/src/services/apiClient.js
+index eb6e593..645a644 100644
+--- a/src/services/apiClient.js
++++ b/src/services/apiClient.js
+@@ -205,6 +205,9 @@ export const apiClient = {
+   async submitAssessment(sessionId, answers) {
+     return this.request('/assessment', { method: 'POST', body: { action: 'submit', session_id: sessionId, answers } });
+   },
++  async claimCertificate(courseId) {
++    return this.request('/assessment', { method: 'POST', body: { action: 'claim_certificate', course_id: courseId } });
++  },
+   async forfeitAssessment(sessionId, reason) {
+     return this.request('/assessment', { method: 'POST', body: { action: 'forfeit', session_id: sessionId, reason } });
+   },
+diff --git a/tests/api_security_and_assessment.test.mjs b/tests/api_security_and_assessment.test.mjs
+index 5823f94..24e7963 100644
+--- a/tests/api_security_and_assessment.test.mjs
++++ b/tests/api_security_and_assessment.test.mjs
+@@ -207,6 +207,12 @@ try {
+ r = await call('assessment', { token: 'alice', query: { course_id: COURSE } });
+ check(r.body.final_unlocked === true && r.body.passed_quizzes.length === moduleCount, 'the final unlocks after all three prerequisites', r.body.final_requirements);
+ 
++const claim = () => call('assessment', {
++  method: 'POST', token: 'alice', body: { action: 'claim_certificate', course_id: COURSE },
++});
++r = await claim();
++check(r.statusCode === 409, 'an eligible learner cannot claim a certificate before passing the final', r.statusCode);
++
+ const finalStart = await call('assessment', { method: 'POST', token: 'alice', body: { action: 'start', course_id: COURSE, quiz_id: 'exam_c08_final' } });
+ const finalSession = finalStart.body.session_id;
+ const finalQuestions = (await sql`SELECT questions FROM assessment_sessions WHERE id = ${finalSession}`)[0].questions;
+@@ -216,15 +222,20 @@ delete process.env.CREDENTIAL_SIGNING_SECRET;
+ try {
+   const answers = Object.fromEntries(finalQuestions.map((q) => [q.id, q.correctOptionId]));
+   r = await call('assessment', { method: 'POST', token: 'alice', body: { action: 'submit', session_id: finalSession, answers } });
+-  check(r.statusCode === 500, 'issuance error surfaces while the server keeps the final pass', r.statusCode);
++  check(r.statusCode === 200 && r.body.is_passed && r.body.credential === null,
++    'an issuance outage preserves the final pass and returns the result without a credential', r.statusCode);
+ } finally {
+   process.env.CREDENTIAL_SIGNING_SECRET = signingSecret;
+ }
+ const retry = () => call('assessment', {
+   method: 'POST', token: 'alice', body: { action: 'submit', session_id: finalSession, answers: {} },
+ });
+-const retries = await Promise.all([retry(), retry()]);
+-r = retries.find((response) => response.body.credential) || retries[0];
++const [claimA, claimB, replay] = await Promise.all([claim(), claim(), retry()]);
++check(claimA.statusCode === 200 && claimB.statusCode === 200 &&
++  claimA.body.credential?.id && claimA.body.credential.id === claimB.body.credential?.id &&
++  claimA.body.credential.id === replay.body.credential?.id,
++  'concurrent certificate claims and a submit replay return the same credential');
++r = replay;
+ check(r.statusCode === 200 && r.body.is_passed && r.body.score_percentage === 100, 'retry issues from the recorded pass without regrading supplied answers', r.statusCode);
+ const issued = await sql`SELECT id FROM credentials WHERE user_id = ${aliceId} AND course_id = ${COURSE} AND automatic_issuance`;
+ check(issued.length === 1, 'concurrent retries create exactly one automatic course credential', issued.length);
+@@ -236,6 +247,9 @@ r = await call('verify', { query: { id: cred.verification_id } });
+ check(r.body.cryptographic_verification?.status === 'VERIFIED_AUTHENTIC', 'public verify: VERIFIED_AUTHENTIC', r.body);
+ check(r.body.credential && !('user_id' in r.body.credential) && !('email' in r.body.credential), 'public verify exposes no user id or email', r.body.credential);
+ 
++r = await call('verify', { query: { id: cred.verification_id, format: 'pdf', exp: '9999999999', sig: 'a'.repeat(64) } });
++check(r.statusCode === 303 && r.headers.location === '/student/profile' && r.body === undefined,
++  'old unauthenticated PDF links lead to the signed-in profile without serving a PDF', r.statusCode);
+ r = await call('profile', { query: { certificate: cred.verification_id } });
+ check(r.statusCode === 401, 'private certificate download requires authentication', r.statusCode);
+ people.outsider = { uid: `outsider${RUN}`, email: `outsider.${RUN}@example.com`, email_verified: true, name: 'Outside Learner' };
+diff --git a/tests/unit_test_certificate_system.mjs b/tests/unit_test_certificate_system.mjs
+index 8249d35..1e2c913 100644
+--- a/tests/unit_test_certificate_system.mjs
++++ b/tests/unit_test_certificate_system.mjs
+@@ -132,30 +132,13 @@ await t('senders: ojas@ primary, shivam@ fallback, de-duplicated', () => {
+   delete process.env.CERT_MAIL_FALLBACK_FROM;
+ });
+ 
+-process.env.CREDENTIAL_SIGNING_SECRET = 'x'.repeat(48);
+-const crypto = await import('../api/_crypto.js');
+ const credRow = { ...cred, id: 'cred_test_1' };
+ 
+-await t('download token: valid, bound to credential, expiring, tamper-proof', () => {
+-  const now = Date.parse('2026-11-30T12:00:00Z');
+-  const { exp, sig } = crypto.certificateDownloadToken(credRow, now);
+-  assert.ok(crypto.verifyCertificateDownloadToken(credRow, exp, sig, now));
+-  assert.ok(crypto.verifyCertificateDownloadToken({ ...credRow, verification_id: 'rk-a-test00000000' }, exp, sig, now), 'ID case-insensitive');
+-  assert.ok(!crypto.verifyCertificateDownloadToken({ ...credRow, id: 'cred_other' }, exp, sig, now), 'other credential');
+-  assert.ok(!crypto.verifyCertificateDownloadToken(credRow, exp + 1, sig, now), 'changed expiry');
+-  assert.ok(!crypto.verifyCertificateDownloadToken(credRow, exp, sig.replace(/^./, (c) => (c === 'a' ? 'b' : 'a')), now), 'changed sig');
+-  assert.ok(!crypto.verifyCertificateDownloadToken(credRow, exp, sig, (exp + 1) * 1000), 'expired');
+-  assert.ok(!crypto.verifyCertificateDownloadToken(credRow, exp, 'zz', now), 'malformed');
+-  assert.ok(!crypto.verifyCertificateDownloadToken(credRow, String(exp) + '.5', sig, now), 'non-integer exp');
+-});
+-
+-await t('certificate e-mail leads with a signed PDF download link', () => {
++await t('certificate e-mail links to the signed-in profile and still includes public verification', () => {
+   const m = delivery.certificateMail(credRow, { attached: true });
+-  const url = delivery.certificateDownloadUrl(credRow);
+-  assert.match(url, /^https:\/\/academy\.example\.test\/api\/verify\?id=RK-A-TEST00000000&format=pdf&exp=\d+&sig=[0-9a-f]{64}$/);
+-  assert.ok(m.html.indexOf('Download your certificate (PDF)') < m.html.indexOf('Verify:'), 'download before verify');
+-  assert.ok(m.html.includes(url.replace(/&/g, '&amp;')));
+-  assert.match(m.text, /Download your certificate \(PDF\): https:/);
++  assert.match(m.html, /https:\/\/academy\.example\.test\/student\/profile/);
++  assert.match(m.text, /Sign in to download your certificate:/);
++  assert.doesNotMatch(m.html, /format=pdf|[?&]sig=/);
+   assert.match(m.html, /also attached/);
+ });
+ 
+diff --git a/tests/unit_test_final_banks.mjs b/tests/unit_test_final_banks.mjs
+index 34c1138..191fe00 100644
+--- a/tests/unit_test_final_banks.mjs
++++ b/tests/unit_test_final_banks.mjs
+@@ -1,15 +1,43 @@
+ // Versioned final banks: balance, uniqueness, draft gating, answer-free public view, schema.
+ import assert from 'assert';
+-import { selectFromFinalBank, publicQuestions } from '../api/_lib/courseRegistry.js';
++import { getCyberCourse, selectFromFinalBank, publicQuestions } from '../api/_lib/courseRegistry.js';
++import { LIBRARY_BANK_LOADERS } from '../api/_data/library/index.js';
++import {
++  MODULE_BANKS,
++  COURSE02_MODULE_BANKS,
++  COURSE03_MODULE_BANKS,
++  COURSE04_MODULE_BANKS,
++  COURSE05_MODULE_BANKS,
++} from '../src/services/db/questionBanks/questionBankEngine.js';
+ import { FINAL_BANKS, loadFinalBank } from '../api/_data/finals/index.js';
+ let n = 0;
+ const ok = (c, m) => { assert.ok(c, m); n++; };
++const legacyModuleBanks = {
++  crs_cyber_intro_01: MODULE_BANKS,
++  crs_cyber_net_02: COURSE02_MODULE_BANKS,
++  crs_cyber_admin_03: COURSE03_MODULE_BANKS,
++  crs_cyber_python_04: COURSE04_MODULE_BANKS,
++  crs_cyber_pentest_05: COURSE05_MODULE_BANKS,
++};
++const normalizeStem = (text) => String(text ?? '').normalize('NFKC').toLowerCase()
++  .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
++
+ for (const [course, entry] of Object.entries(FINAL_BANKS)) {
+   const bank = (await entry.load()).default;
+   ok(bank.course_id === course && bank.version === entry.version, `${course}: id/version match`);
+   ok(bank.questions.every((q) => q.options.length === 4 && q.correct >= 0 && q.correct < 4 && q.rationale && q.lessons?.length), `${course}: schema`);
+   ok(new Set(bank.questions.map((q) => q.id)).size === bank.questions.length, `${course}: unique ids`);
+   const mods = [...new Set(bank.questions.map((q) => q.module))];
++  const { modules } = await getCyberCourse(course);
++  assert.deepEqual([...mods].sort((a, b) => a - b), modules.map((_, i) => i + 1), `${course}: all modules covered`);
++  const lessonIds = new Set(modules.flatMap((m) => (m.lessons || []).map((l) => l.id)));
++  ok(bank.questions.every((q) => q.lessons.every((id) => lessonIds.has(id))), `${course}: supporting lessons exist`);
++  const moduleBanks = legacyModuleBanks[course] ?? (await LIBRARY_BANK_LOADERS[course]()).default.modules;
++  const moduleStems = new Set(Object.values(moduleBanks).flat().map((q) => normalizeStem(q.q ?? q.text ?? q.question)));
++  ok(!moduleStems.has(''), `${course}: module stems readable`);
++  const finalStems = bank.questions.map((q) => normalizeStem(q.q));
++  ok(finalStems.every(Boolean) && new Set(finalStems).size === finalStems.length, `${course}: distinct final stems`);
++  ok(finalStems.every((stem) => !moduleStems.has(stem)), `${course}: no module quiz repeats in the final`);
+   for (let i = 0; i < 200; i++) {
+     const want = i % 2 ? 50 : 60;
+     const pick = selectFromFinalBank(bank, want);
