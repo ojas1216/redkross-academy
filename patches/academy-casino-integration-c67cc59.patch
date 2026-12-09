@@ -1,0 +1,1586 @@
+diff --git a/.env.example b/.env.example
+index 68af945..74a9378 100644
+--- a/.env.example
++++ b/.env.example
+@@ -82,3 +82,9 @@ ACADEMY_CSP_MODE=enforce
+ # is set at build time with a demo- VITE_FIREBASE_PROJECT_ID; the bundle audit rejects such a dist/.
+ # FIREBASE_AUTH_EMULATOR_HOST=
+ # VITE_FIREBASE_AUTH_EMULATOR_HOST=
++
++# --- RedKross Cyber Casino (docs/CYBER_CASINO_INTEGRATION.md) ---------------
++# Server: proxy /casino to the casino service on this host. Empty = casino off.
++CASINO_UPSTREAM=
++# Client (build time): shows the Cyber Casino links in the navbar and Token Wallet. Use /casino/.
++VITE_CASINO_URL=
+diff --git a/api/_lib/access.js b/api/_lib/access.js
+index 9abc7e4..33df348 100644
+--- a/api/_lib/access.js
++++ b/api/_lib/access.js
+@@ -48,21 +48,32 @@ export async function isKnownCourse(courseId) {
+   return (await courseCatalog()).some((c) => c.id === courseId);
+ }
+ 
+-/** { [course_id]: { visibility, price_inr } } with defaults applied for every known course. */
++/**
++ * { [course_id]: { visibility, price_inr, token_price } } with defaults applied for every known course.
++ * token_price = Academy tokens that unlock the course in the Token Store (0 = not for tokens).
++ */
+ export async function courseSettingsMap() {
+-  const rows = await sql`SELECT course_id, visibility, price_inr FROM course_settings`;
++  const rows = await sql`SELECT course_id, visibility, price_inr, token_price FROM course_settings`;
+   const byId = Object.fromEntries(rows.map((r) => [r.course_id, r]));
+   const out = {};
+   for (const c of await courseCatalog()) {
+     const r = byId[c.id];
+-    out[c.id] = { visibility: r?.visibility || defaultVisibility(c.id), price_inr: Number(r?.price_inr || 0) };
++    out[c.id] = {
++      visibility: r?.visibility || defaultVisibility(c.id),
++      price_inr: Number(r?.price_inr || 0),
++      token_price: Number(r?.token_price || 0),
++    };
+   }
+   return out;
+ }
+ 
+ export async function courseSetting(courseId) {
+-  const rows = await sql`SELECT visibility, price_inr FROM course_settings WHERE course_id = ${courseId} LIMIT 1`;
+-  return { visibility: rows[0]?.visibility || defaultVisibility(courseId), price_inr: Number(rows[0]?.price_inr || 0) };
++  const rows = await sql`SELECT visibility, price_inr, token_price FROM course_settings WHERE course_id = ${courseId} LIMIT 1`;
++  return {
++    visibility: rows[0]?.visibility || defaultVisibility(courseId),
++    price_inr: Number(rows[0]?.price_inr || 0),
++    token_price: Number(rows[0]?.token_price || 0),
++  };
+ }
+ 
+ /** Course ids the user has been granted (individual grants + active cohort bundles). */
+@@ -80,7 +91,8 @@ export async function grantedCourseIds(userId) {
+ }
+ 
+ /**
+- * Decides whether a user may enrol in / study a course.
++ * Decides whether a user may enrol in / study a course. (A course bought in the Token Store is
++ * an ordinary course_access grant with source TOKENS, so it counts as OK_GRANTED.)
+  * Returns { allowed, reason, setting } where reason is one of
+  * OK_FREE | OK_GRANTED | OK_ENROLLED | OK_ADMIN | COMING_SOON | NOT_AVAILABLE | PAYMENT_REQUIRED.
+  */
+diff --git a/api/_lib/tokens.js b/api/_lib/tokens.js
+new file mode 100644
+index 0000000..7932866
+--- /dev/null
++++ b/api/_lib/tokens.js
+@@ -0,0 +1,122 @@
++/**
++ * RedKross tokens: one wallet (reward_ledger) shared by the Academy and the Cyber Casino.
++ *
++ *   casinoNet      = SUM(amount) of casino_* rows and transfer_out_casino rows
++ *   academyNet     = SUM(amount) of every other row (learning rewards, transfers in from the
++ *                    casino, Token Store purchases, admin adjustments, penalties, ...)
++ *   balance        = academyNet + casinoNet
++ *   academy_tokens = clamp(0, balance, academyNet - max(0, -casinoNet))
++ *   casino_winnings = balance - academy_tokens
++ *
++ * Academy tokens are what the Token Store accepts. Casino winnings must first be transferred
++ * from the casino Wallet page (the Academy receives 60%), so table winnings can never buy a
++ * course directly. Losses at the tables come out of Academy tokens first.
++ *
++ * The same rule is in the casino (server/wallet.js) and in SQL as rk_academy_tokens(user_id)
++ * (scripts/migrations/2026-12-02_cyber_casino_and_token_store.sql). Keep all three in sync.
++ */
++import { sql } from '../_db.js';
++import { randomId } from './learning.js';
++
++export const TRANSFER_OUT = 'transfer_out_casino';
++export const TRANSFER_IN = 'transfer_in_academy';
++export const PURCHASE = 'academy_purchase';
++
++export const isCasinoType = (type) => Boolean(type) && (type.startsWith('casino_') || type === TRANSFER_OUT);
++
++/** Same advisory-lock key as the casino, so a casino stake and a purchase never race. */
++export const walletLockKey = (userId) => `rk-wallet:${userId}`;
++
++export function summarizeWallet(entries) {
++  let academyNet = 0;
++  let casinoNet = 0;
++  for (const { amount, type } of entries) {
++    const n = Number(amount) || 0;
++    if (isCasinoType(type)) casinoNet += n;
++    else academyNet += n;
++  }
++  const balance = academyNet + casinoNet;
++  const academyTokens = Math.max(0, Math.min(balance, academyNet - Math.max(0, -casinoNet)));
++  return {
++    balance,
++    academy_tokens: academyTokens,
++    casino_winnings: Math.max(0, balance - academyTokens),
++    casino_net: casinoNet,
++  };
++}
++
++export async function walletSummary(userId, db = sql) {
++  const rows = await db`SELECT amount, transaction_type AS type FROM reward_ledger WHERE user_id = ${userId}`;
++  return summarizeWallet(rows);
++}
++
++/**
++ * Runs fn(tx) inside one transaction on a dedicated connection. tx is a tagged template like
++ * `sql`. Needs the pg pool (self-hosted PostgreSQL, as in production); the Neon HTTP driver has
++ * no interactive transactions, so purchases answer 503 there instead of risking a double spend.
++ */
++export async function withTransaction(fn, pool = sql.pool) {
++  if (!pool) {
++    const err = new Error('Token purchases need the PostgreSQL pool (DB_ENGINE=pg).');
++    err.status = 503;
++    throw err;
++  }
++  const client = await pool.connect();
++  const tx = async (strings, ...values) => {
++    let text = '';
++    for (let i = 0; i < strings.length; i++) {
++      text += strings[i];
++      if (i < values.length) text += `$${i + 1}`;
++    }
++    return (await client.query(text, values)).rows;
++  };
++  try {
++    await client.query('BEGIN');
++    const out = await fn(tx);
++    await client.query('COMMIT');
++    return out;
++  } catch (err) {
++    await client.query('ROLLBACK').catch(() => {});
++    throw err;
++  } finally {
++    client.release();
++  }
++}
++
++/**
++ * Spends Academy tokens to unlock a course: one ledger row (academy_purchase, -price) and one
++ * course_access grant (source TOKENS), atomically, under the shared wallet lock.
++ * Idempotent per requestId. Returns { ok, reason?, duplicate?, summary? }.
++ */
++export async function unlockCourseWithTokens({ userId, courseId, courseTitle, price, requestId }, { pool } = {}) {
++  if (!Number.isInteger(price) || price <= 0) return { ok: false, reason: 'NOT_FOR_TOKENS' };
++  return withTransaction(async (tx) => {
++    await tx`SELECT pg_advisory_xact_lock(hashtext(${walletLockKey(userId)}))`;
++    const key = `tokens:unlock:${userId}:${courseId}:${requestId}`;
++    if ((await tx`SELECT 1 FROM reward_ledger WHERE idempotency_key = ${key}`).length) {
++      return { ok: true, duplicate: true };
++    }
++    const owned = await tx`
++      SELECT 1 FROM course_access WHERE user_id = ${userId} AND course_id = ${courseId} AND revoked_at IS NULL
++    `;
++    if (owned.length) return { ok: false, reason: 'ALREADY_UNLOCKED' };
++
++    const rows = await tx`SELECT amount, transaction_type AS type FROM reward_ledger WHERE user_id = ${userId}`;
++    const before = summarizeWallet(rows);
++    if (before.academy_tokens < price) return { ok: false, reason: 'INSUFFICIENT_ACADEMY_TOKENS', summary: before };
++
++    const ledgerId = randomId('rw');
++    await tx`
++      INSERT INTO reward_ledger (id, user_id, amount, transaction_type, description, idempotency_key, created_at)
++      VALUES (${ledgerId}, ${userId}, ${-price}, ${PURCHASE}, ${`Token Store: unlocked ${courseTitle}`.slice(0, 500)}, ${key}, NOW())
++    `;
++    await tx`
++      INSERT INTO course_access (user_id, course_id, source, source_ref, granted_by, granted_at)
++      VALUES (${userId}, ${courseId}, 'TOKENS', ${ledgerId}, ${userId}, NOW())
++      ON CONFLICT (user_id, course_id) DO UPDATE
++        SET source = 'TOKENS', source_ref = EXCLUDED.source_ref, granted_by = EXCLUDED.granted_by,
++            granted_at = NOW(), revoked_at = NULL
++    `;
++    return { ok: true, duplicate: false, ledgerId, summary: summarizeWallet([...rows, { amount: -price, type: PURCHASE }]) };
++  }, pool);
++}
+diff --git a/api/manage.js b/api/manage.js
+index f404333..d997149 100644
+--- a/api/manage.js
++++ b/api/manage.js
+@@ -630,14 +630,21 @@ const ACTIONS = {
+     if (!(await isKnownCourse(courseId))) return { __status: 404, error: 'Unknown course' };
+     const visibility = str(b.visibility, 20).toUpperCase();
+     const price = intOrNull(b.price_inr);
++    // Omitted token_price (older console builds) keeps the stored value.
++    const tokenPrice = b.token_price === undefined || b.token_price === null || b.token_price === '' ? null : intOrNull(b.token_price);
+     if (!VISIBILITIES.includes(visibility)) return { __status: 400, error: 'Invalid visibility' };
+     if (!(price >= 0 && price <= 1000000)) return { __status: 400, error: 'Price must be 0 or more (in rupees)' };
++    if (tokenPrice !== null && !(tokenPrice >= 0 && tokenPrice <= 1000000)) {
++      return { __status: 400, error: 'Token price must be a whole number, 0 or more' };
++    }
+     await sql`
+-      INSERT INTO course_settings (course_id, visibility, price_inr, updated_by, updated_at)
+-      VALUES (${courseId}, ${visibility}, ${price}, ${ctx.user.id}, NOW())
+-      ON CONFLICT (course_id) DO UPDATE SET visibility = ${visibility}, price_inr = ${price}, updated_by = ${ctx.user.id}, updated_at = NOW()
++      INSERT INTO course_settings (course_id, visibility, price_inr, token_price, updated_by, updated_at)
++      VALUES (${courseId}, ${visibility}, ${price}, ${tokenPrice ?? 0}, ${ctx.user.id}, NOW())
++      ON CONFLICT (course_id) DO UPDATE SET visibility = ${visibility}, price_inr = ${price},
++        token_price = COALESCE(${tokenPrice}::int, course_settings.token_price),
++        updated_by = ${ctx.user.id}, updated_at = NOW()
+     `;
+-    await audit(ctx.user.id, 'COURSE_SETTINGS_UPDATED', 'courses', courseId, { visibility, price_inr: price });
++    await audit(ctx.user.id, 'COURSE_SETTINGS_UPDATED', 'courses', courseId, { visibility, price_inr: price, token_price: tokenPrice });
+     return { success: true };
+   },
+ 
+diff --git a/api/wallet.js b/api/wallet.js
+index 800958c..6d5f3a6 100644
+--- a/api/wallet.js
++++ b/api/wallet.js
+@@ -1,32 +1,161 @@
+ import { sql, json, cors, serverError } from './_db.js';
+-import { requireUser } from './_auth.js';
++import { requireUser, audit } from './_auth.js';
++import { courseCatalog, courseSettingsMap, courseSetting, grantedCourseIds, checkCourseAccess, getLearningCourse } from './_lib/access.js';
++import { ensureEnrolment, awardTokens } from './_lib/learning.js';
++import { summarizeWallet, unlockCourseWithTokens } from './_lib/tokens.js';
++import { dispatchWebhook } from './_webhooks.js';
+ 
+-/** GET /api/wallet - the caller's token ledger (admins may pass ?userId= to inspect another account). */
++/**
++ * /api/wallet - the caller's RedKross token wallet (shared with the Cyber Casino).
++ *
++ *   GET                       balance, Academy tokens vs casino winnings, ledger
++ *                             (admins may pass ?userId= to inspect another account)
++ *   GET  ?include=store       ... plus the Token Store: courses that can be unlocked with tokens
++ *   POST { action: 'unlock_course', course_id, request_id }
++ *                             spend Academy tokens on a course (token_price set by an admin)
++ */
+ export default async function handler(req, res) {
+   if (cors(req, res)) return;
+-  if (req.method !== 'GET') return json(res, { error: 'Method not allowed' }, 405);
+   try {
+-    const ctx = await requireUser(req, res);
+-    if (!ctx) return;
+-    const target = ctx.isAdmin && req.query?.userId ? String(req.query.userId) : ctx.user.id;
+-    const [wallet] = await sql`
+-      SELECT COALESCE(SUM(amount), 0) AS balance,
+-             COALESCE(SUM(amount) FILTER (WHERE amount > 0), 0) AS total_earned,
+-             -COALESCE(SUM(amount) FILTER (WHERE amount < 0), 0) AS total_spent,
+-             (SELECT COALESCE(json_agg(page ORDER BY page.created_at DESC, page.id DESC), '[]'::json)
+-              FROM (
+-                SELECT id, amount, COALESCE(transaction_type, 'reward') AS transaction_type, description, created_at
+-                FROM reward_ledger WHERE user_id = ${target} ORDER BY created_at DESC, id DESC LIMIT 500
+-              ) AS page) AS transactions
+-      FROM reward_ledger WHERE user_id = ${target}
+-    `;
+-    return json(res, {
+-      balance: Number(wallet.balance),
+-      total_earned: Number(wallet.total_earned),
+-      total_spent: Number(wallet.total_spent),
+-      transactions: wallet.transactions,
+-    });
++    if (req.method === 'GET') return await getWallet(req, res);
++    if (req.method === 'POST') return await postWallet(req, res);
++    return json(res, { error: 'Method not allowed' }, 405);
+   } catch (error) {
++    if (error?.status === 503) return json(res, { error: 'Token purchases are temporarily unavailable.' }, 503);
+     return serverError(res, error, 'api/wallet');
+   }
+ }
++
++async function getWallet(req, res) {
++  const ctx = await requireUser(req, res);
++  if (!ctx) return;
++  const target = ctx.isAdmin && req.query?.userId ? String(req.query.userId) : ctx.user.id;
++  const [wallet] = await sql`
++    SELECT COALESCE(SUM(amount), 0) AS balance,
++           COALESCE(SUM(amount) FILTER (WHERE amount > 0), 0) AS total_earned,
++           -COALESCE(SUM(amount) FILTER (WHERE amount < 0), 0) AS total_spent,
++           (SELECT COALESCE(json_agg(page ORDER BY page.created_at DESC, page.id DESC), '[]'::json)
++            FROM (
++              SELECT id, amount, COALESCE(transaction_type, 'reward') AS transaction_type, description, created_at
++              FROM reward_ledger WHERE user_id = ${target} ORDER BY created_at DESC, id DESC LIMIT 500
++            ) AS page) AS transactions
++    FROM reward_ledger WHERE user_id = ${target}
++  `;
++  const split = await sql`SELECT amount, transaction_type AS type FROM reward_ledger WHERE user_id = ${target}`;
++  const summary = summarizeWallet(split);
++  const body = {
++    balance: Number(wallet.balance),
++    total_earned: Number(wallet.total_earned),
++    total_spent: Number(wallet.total_spent),
++    academy_tokens: summary.academy_tokens,
++    casino_winnings: summary.casino_winnings,
++    transactions: wallet.transactions,
++  };
++  if (req.query?.include === 'store' && target === ctx.user.id) {
++    body.store = await tokenStore(ctx);
++  }
++  return json(res, body);
++}
++
++/**
++ * Tokens are an alternative to paying for a course, so only published, paid courses with a token
++ * price are for sale (free courses are open anyway; hidden ones are for invited batches only).
++ */
++export function isForTokens(setting) {
++  return Boolean(setting) && setting.visibility === 'PUBLISHED' && setting.price_inr > 0 && setting.token_price > 0;
++}
++
++/** Courses an admin has given a token price, with whether the caller already has them. */
++async function tokenStore(ctx) {
++  const [catalog, settings, granted, enrolled] = await Promise.all([
++    courseCatalog(),
++    courseSettingsMap(),
++    grantedCourseIds(ctx.user.id),
++    sql`SELECT course_id FROM enrolments WHERE user_id = ${ctx.user.id}`,
++  ]);
++  const owned = new Set([...granted, ...enrolled.map((r) => r.course_id)]);
++  const courses = catalog
++    .filter((c) => isForTokens(settings[c.id]))
++    .map((c) => ({
++      id: c.id,
++      code: c.code,
++      title: c.title,
++      division: c.division,
++      token_price: settings[c.id].token_price,
++      price_inr: settings[c.id].price_inr,
++      unlocked: owned.has(c.id),
++    }));
++  return { courses };
++}
++
++const REQUEST_ID = /^[A-Za-z0-9-]{8,64}$/;
++const MESSAGES = {
++  NOT_FOR_TOKENS: 'This course cannot be unlocked with tokens.',
++  ALREADY_UNLOCKED: 'You already have this course.',
++  FREE_COURSE: 'This course is free: enrol directly, no tokens needed.',
++  INSUFFICIENT_ACADEMY_TOKENS: 'Not enough Academy tokens. Earn more by learning, or transfer casino winnings from the Cyber Casino wallet.',
++};
++
++async function postWallet(req, res) {
++  const ctx = await requireUser(req, res);
++  if (!ctx) return;
++  const body = req.body || {};
++  if (body.action !== 'unlock_course') return json(res, { error: 'Unknown action' }, 400);
++  const courseId = String(body.course_id || '').slice(0, 100);
++  const requestId = String(body.request_id || '');
++  if (!REQUEST_ID.test(requestId)) return json(res, { error: 'Invalid request id' }, 400);
++
++  const spec = await getLearningCourse(courseId);
++  if (!spec) return json(res, { error: 'Unknown course' }, 404);
++  const setting = await courseSetting(courseId);
++  const reject = (reason, status, extra = {}) => json(res, { error: MESSAGES[reason], reason, ...extra }, status);
++  if (!isForTokens(setting)) return reject('NOT_FOR_TOKENS', 400);
++
++  const access = await checkCourseAccess(ctx, courseId);
++  if (access.allowed) return reject(access.reason === 'OK_FREE' ? 'FREE_COURSE' : 'ALREADY_UNLOCKED', 409);
++
++  const result = await unlockCourseWithTokens({
++    userId: ctx.user.id,
++    courseId,
++    courseTitle: spec.title,
++    price: setting.token_price,
++    requestId,
++  });
++  if (!result.ok) {
++    return reject(result.reason, result.reason === 'INSUFFICIENT_ACADEMY_TOKENS' ? 402 : 409, {
++      token_price: setting.token_price,
++      academy_tokens: result.summary?.academy_tokens,
++      casino_winnings: result.summary?.casino_winnings,
++    });
++  }
++
++  if (!result.duplicate) {
++    await audit(ctx.user.id, 'COURSE_UNLOCKED_WITH_TOKENS', 'course_access', courseId, {
++      tokens: setting.token_price,
++      ledger_id: result.ledgerId,
++    });
++  }
++  // Enrol straight away (same as redeeming a code); the enrolment bonus applies as usual.
++  const { enrolment, created } = await ensureEnrolment(ctx.user, spec);
++  if (created) {
++    await awardTokens(ctx.user.id, 50, 'enrolment_bonus', `Enrolled in ${spec.title}`, `enrol:${ctx.user.id}:${spec.id}`);
++    dispatchWebhook('student.enrolled', {
++      userId: ctx.user.id,
++      email: ctx.user.email,
++      fullName: ctx.user.full_name,
++      cadetId: ctx.user.cadet_id,
++      courseTitle: spec.title,
++      enrolledAt: enrolment.enrolled_at,
++    });
++  }
++  const after = summarizeWallet(await sql`SELECT amount, transaction_type AS type FROM reward_ledger WHERE user_id = ${ctx.user.id}`);
++  return json(res, {
++    success: true,
++    duplicate: Boolean(result.duplicate),
++    course_id: courseId,
++    spent: setting.token_price,
++    balance: after.balance,
++    academy_tokens: after.academy_tokens,
++    casino_winnings: after.casino_winnings,
++  });
++}
+diff --git a/docs/CYBER_CASINO_INTEGRATION.md b/docs/CYBER_CASINO_INTEGRATION.md
+new file mode 100644
+index 0000000..d1abc47
+--- /dev/null
++++ b/docs/CYBER_CASINO_INTEGRATION.md
+@@ -0,0 +1,57 @@
++# RedKross Cyber Casino + Token Store
++
++Branch `feature/casino-integration`. Connects the Cyber Casino (separate repository/service) to the Academy and
++makes tokens spendable on courses.
++
++## What students get
++
++- **One account.** The casino is served at `/casino/` on this origin, so it reads the Academy Firebase session.
++  No second login. The navbar and the Token Wallet page link to it (when `VITE_CASINO_URL` is set at build time).
++- **One wallet.** The casino writes to `reward_ledger` (`casino_*` rows). Balance in the navbar includes casino play.
++- **Token Store** (`/student/tokens`, now backed by the server instead of the old local mock): Academy tokens unlock
++  courses an admin has given a token price. Also offered in the course page's access dialog ("Unlock with N tokens").
++  Tokens can be kept for later; nothing expires.
++
++## Rules
++
++- Only **Academy tokens** buy courses (learning rewards + casino winnings *transferred* at 60%). Raw casino
++  winnings cannot. Losses at the tables come out of Academy tokens first. Rule: `api/_lib/tokens.js`, the
++  same as the casino's `server/wallet.js` and SQL `rk_academy_tokens()`.
++- Only **Published, paid** courses with `token_price > 0` are sold for tokens. Free courses are open anyway;
++  hidden courses stay batch-only.
++- A purchase is one transaction under the shared wallet lock (`rk-wallet:<user>`, also used by the casino):
++  an `academy_purchase` ledger row (-price) + a `course_access` grant with `source = 'TOKENS'`, then enrolment
++  (usual +50 enrolment bonus). Idempotent per request id; a second purchase of the same course is refused.
++  Audit action `COURSE_UNLOCKED_WITH_TOKENS`. Needs the pg pool (`DB_ENGINE=pg`, as in production).
++
++## Changes
++
++| File | Change |
++|---|---|
++| `scripts/migrations/2026-12-02_cyber_casino_and_token_store.sql` | `casino_rounds`, `rk_academy_tokens()`, `course_settings.token_price`, ledger index |
++| `server/casinoProxy.js`, `server/productionServer.js` | `/casino` proxy (after the access gate, before body parsers; own rate limiter; Academy security headers/CSP kept, upstream ones and cookies dropped; friendly 502) |
++| `api/_lib/tokens.js` | wallet rule, transaction helper, `unlockCourseWithTokens()` |
++| `api/wallet.js` | GET adds `academy_tokens`, `casino_winnings`, `?include=store`; POST `unlock_course` |
++| `api/_lib/access.js`, `api/manage.js` | `token_price` in course settings; admin can set it |
++| `src/pages/student/TokenWalletPage.jsx` | real wallet, Token Store, Cyber Casino card, ledger |
++| `src/components/courses/CourseAccess.jsx` | "Unlock with N tokens" in the access dialog and labels |
++| `src/pages/admin/console/ManagePages.jsx` | token price field and column |
++| `src/components/common/Navbar.jsx` | Cyber Casino links |
++| `tests/api_token_store.test.mjs` | 23 checks (in `npm run test:api`) |
++
++## Deploy order
++
++1. `npm run db:migrate` (the catalog reads `token_price`, so migrate **before** deploying this code).
++2. Start the casino on `127.0.0.1:4100` in academy mode (see the casino README).
++3. Set `CASINO_UPSTREAM=http://127.0.0.1:4100`, build with `VITE_CASINO_URL=/casino/`, restart.
++4. Admin console -> Courses: set token prices.
++
++Rollback: unset `CASINO_UPSTREAM` / `VITE_CASINO_URL`. The migration is additive.
++
++## Verified
++
++Against a PostgreSQL wire-protocol test server (PGlite) with `scripts/schema.sql` + all migrations:
++`api_security_and_assessment` 52/52, `api_admin_cohorts_codes` 88/88, `api_token_store` 23/23; unit suites pass
++(except `unit_test_access_gate`, which fails identically on the baseline on Windows: file modes); `npm run build`
++and `audit_client_bundle` pass. End to end through `productionServer.js` -> `/casino` -> casino (academy mode, real pg):
++15/15. Not yet tested with a real Firebase project: do that on staging.
+diff --git a/package.json b/package.json
+index 6929749..7214be5 100644
+--- a/package.json
++++ b/package.json
+@@ -21,7 +21,7 @@
+     "db:migrate": "node scripts/runMigrations.js",
+     "db:seed": "node scripts/seedDatabase.js",
+     "start:prod": "node server/productionServer.js",
+-    "test:api": "node tests/api_security_and_assessment.test.mjs && node tests/api_admin_cohorts_codes.test.mjs && node tests/api_proctoring.test.mjs",
++    "test:api": "node tests/api_security_and_assessment.test.mjs && node tests/api_admin_cohorts_codes.test.mjs && node tests/api_proctoring.test.mjs && node tests/api_token_store.test.mjs",
+     "audit:bundle": "node scripts/audit_client_bundle.mjs",
+     "import:library": "node scripts/import_library_courses.mjs",
+     "check:library": "node scripts/check_library_import.mjs",
+diff --git a/scripts/migrations/2026-12-02_cyber_casino_and_token_store.sql b/scripts/migrations/2026-12-02_cyber_casino_and_token_store.sql
+new file mode 100644
+index 0000000..4e105bb
+--- /dev/null
++++ b/scripts/migrations/2026-12-02_cyber_casino_and_token_store.sql
+@@ -0,0 +1,63 @@
++-- RedKross Cyber Casino <-> Academy integration (2026-12-02).
++--
++-- The same file ships in both repositories:
++--   Academy:  scripts/migrations/2026-12-02_cyber_casino_and_token_store.sql  (applied by `npm run db:migrate`)
++--   Casino:   migrations/004_academy_integration.sql  (supersedes the casino's 001-003)
++-- It is idempotent. Apply it BEFORE deploying the release that uses it: the Academy catalog reads
++-- course_settings.token_price.
++--
++--  1. casino_rounds              rounds played in the casino (tokens stay in reward_ledger)
++--  2. rk_academy_tokens()        how many of a user's tokens are Academy tokens (spendable in the
++--                                Academy Token Store). Same rule as server/wallet.js in the casino
++--                                and api/_lib/tokens.js in the Academy. Keep all three in sync.
++--  3. course_settings.token_price   Academy tokens needed to unlock a course (0 = not for tokens)
++--  4. an index for per-user wallet summaries
++
++CREATE TABLE IF NOT EXISTS casino_rounds (
++    id          VARCHAR(100) PRIMARY KEY,
++    user_id     VARCHAR(100) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++    game_id     VARCHAR(50)  NOT NULL,
++    practice    BOOLEAN      NOT NULL DEFAULT false,
++    status      VARCHAR(20)  NOT NULL,
++    stake       INTEGER      NOT NULL DEFAULT 0,
++    started_at  TIMESTAMPTZ  NOT NULL,
++    data        JSONB        NOT NULL
++);
++CREATE INDEX IF NOT EXISTS idx_casino_rounds_user_status ON casino_rounds(user_id, status);
++CREATE INDEX IF NOT EXISTS idx_casino_rounds_started ON casino_rounds(started_at);
++
++CREATE INDEX IF NOT EXISTS idx_reward_ledger_user_type_created
++    ON reward_ledger(user_id, transaction_type, created_at);
++
++-- Casino rows: casino_* (stakes, payouts, refunds) and transfer_out_casino.
++-- Everything else is the Academy side (learning rewards, transfer_in_academy, purchases, adjustments).
++CREATE OR REPLACE FUNCTION rk_academy_tokens(p_user_id VARCHAR)
++RETURNS INTEGER
++LANGUAGE sql STABLE AS $$
++  WITH rows AS (
++    SELECT amount,
++           (COALESCE(transaction_type, '') LIKE 'casino\_%'
++            OR COALESCE(transaction_type, '') = 'transfer_out_casino') AS is_casino
++    FROM reward_ledger
++    WHERE user_id = p_user_id
++  ), t AS (
++    SELECT COALESCE(SUM(amount), 0) AS balance,
++           COALESCE(SUM(amount) FILTER (WHERE NOT is_casino), 0) AS academy_net,
++           COALESCE(SUM(amount) FILTER (WHERE is_casino), 0) AS casino_net
++    FROM rows
++  )
++  SELECT GREATEST(0, LEAST(balance, academy_net - GREATEST(0, -casino_net)))::int FROM t;
++$$;
++
++-- Older name used by 002/003. Same answer.
++CREATE OR REPLACE FUNCTION casino_discount_eligible(p_user_id VARCHAR)
++RETURNS INTEGER
++LANGUAGE sql STABLE AS $$ SELECT rk_academy_tokens(p_user_id) $$;
++
++ALTER TABLE course_settings ADD COLUMN IF NOT EXISTS token_price INTEGER NOT NULL DEFAULT 0;
++DO $$
++BEGIN
++  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'course_settings_token_price_check') THEN
++    ALTER TABLE course_settings ADD CONSTRAINT course_settings_token_price_check CHECK (token_price >= 0);
++  END IF;
++END $$;
+diff --git a/server/casinoProxy.js b/server/casinoProxy.js
+new file mode 100644
+index 0000000..6b2cf22
+--- /dev/null
++++ b/server/casinoProxy.js
+@@ -0,0 +1,95 @@
++/**
++ * RedKross Cyber Casino at https://academy.redkross.org.in/casino/
++ *
++ * The casino is a separate Node service (its own repository) bound to 127.0.0.1. This proxy
++ * puts it on the Academy's origin, which is what connects the two:
++ *  - one sign-in: the casino page reads the student's existing Firebase session (same origin)
++ *  - one wallet: the casino uses this database's reward_ledger (see api/_lib/tokens.js)
++ *  - the Academy's protections apply to it too: security headers and CSP (set before this runs),
++ *    the access gate (mounted before this), rate limiting (below)
++ *
++ * Enabled only when CASINO_UPSTREAM is set (e.g. http://127.0.0.1:4100). Must be mounted before
++ * the body parsers so request bodies stream through untouched.
++ */
++import http from 'http';
++
++// Upstream security headers are dropped: the Academy's own headers (CSP, frame, HSTS) already
++// sit on the response, and the Academy's CSP is the one that allows Firebase token refresh.
++const DROP_RESPONSE = new Set([
++  'content-security-policy',
++  'content-security-policy-report-only',
++  'x-frame-options',
++  'referrer-policy',
++  'strict-transport-security',
++  'set-cookie', // the casino never sets cookies in academy mode
++  'connection',
++  'keep-alive',
++  'transfer-encoding',
++]);
++// The Academy's cookies (gate session) are none of the casino's business.
++const DROP_REQUEST = new Set(['cookie', 'connection', 'keep-alive', 'upgrade', 'proxy-connection']);
++
++export function parseCasinoUpstream(value) {
++  if (!value) return null;
++  const url = new URL(value);
++  if (url.protocol !== 'http:') throw new Error('CASINO_UPSTREAM must be an http:// URL on this host');
++  if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
++    throw new Error('CASINO_UPSTREAM must point at a loopback address (the casino binds 127.0.0.1)');
++  }
++  return url;
++}
++
++export function mountCasinoProxy(app, { upstream = process.env.CASINO_UPSTREAM, rateLimiter } = {}) {
++  const target = parseCasinoUpstream(upstream);
++  if (!target) return false;
++
++  if (rateLimiter) app.use('/casino/api', rateLimiter);
++
++  app.use('/casino', (req, res) => {
++    // "/casino" (no slash) -> "/casino/" so the page's relative URLs resolve. Checked on the raw
++    // URL: Express routing is not strict, so a route for "/casino" would also match "/casino/".
++    const rawPath = req.originalUrl.split('?')[0];
++    if (rawPath === '/casino') {
++      const qs = req.originalUrl.slice(rawPath.length);
++      return res.redirect(301, `/casino/${qs}`);
++    }
++    const headers = {};
++    for (const [k, v] of Object.entries(req.headers)) {
++      if (!DROP_REQUEST.has(k.toLowerCase())) headers[k] = v;
++    }
++    headers.host = target.host;
++    headers['x-forwarded-host'] = req.headers.host || '';
++    headers['x-forwarded-proto'] = req.protocol;
++
++    const upstreamReq = http.request(
++      {
++        hostname: target.hostname.replace(/^\[|\]$/g, ''),
++        port: target.port || 80,
++        method: req.method,
++        path: req.url, // already stripped of the /casino mount path
++        headers,
++        timeout: 30_000,
++      },
++      (upstreamRes) => {
++        res.status(upstreamRes.statusCode || 502);
++        for (const [k, v] of Object.entries(upstreamRes.headers)) {
++          if (!DROP_RESPONSE.has(k.toLowerCase())) res.setHeader(k, v);
++        }
++        upstreamRes.pipe(res);
++      },
++    );
++    upstreamReq.on('timeout', () => upstreamReq.destroy(new Error('casino upstream timeout')));
++    upstreamReq.on('error', (err) => {
++      console.warn('[casino] upstream error:', err.code || err.message);
++      if (res.headersSent) return res.destroy();
++      res.setHeader('Cache-Control', 'no-store');
++      if (req.path.startsWith('/api/')) return res.status(502).json({ error: 'CASINO_UNAVAILABLE' });
++      return res
++        .status(502)
++        .type('html')
++        .send('<!doctype html><title>Cyber Casino</title><body style="background:#071018;color:#E2D9CE;font-family:sans-serif;padding:40px;text-align:center"><h1>The Cyber Casino is taking a short break</h1><p>Your tokens are safe in your Academy wallet. Please try again in a few minutes.</p><p><a style="color:#FFA439" href="/student">Back to the Academy</a></p></body>');
++    });
++    req.pipe(upstreamReq);
++  });
++  return true;
++}
+diff --git a/server/productionServer.js b/server/productionServer.js
+index 39c59bc..d21b7fc 100644
+--- a/server/productionServer.js
++++ b/server/productionServer.js
+@@ -27,6 +27,7 @@ import { createRateLimiter } from './rateLimit.js';
+ import { productionConfigurationErrors } from './productionConfig.js';
+ import { loadGate, gateEnabled, gateCutoff } from '../api/_gate.js';
+ import { mountAccessGate } from './accessGate.js';
++import { mountCasinoProxy } from './casinoProxy.js';
+ 
+ dotenv.config();
+ 
+@@ -145,6 +146,14 @@ if (mountAccessGate(app, { gateDistDir: path.join(__dirname, '../dist-gate') }))
+   console.log(`[gate] access gate ON (existing accounts only, cutoff ${gateCutoff()})`);
+ }
+ 
++// RedKross Cyber Casino on this origin at /casino (server/casinoProxy.js). After the access gate,
++// before the body parsers. Off unless CASINO_UPSTREAM is set.
++if (mountCasinoProxy(app, {
++  rateLimiter: createRateLimiter({ name: 'casino', perUser: 300, perAnonIp: 120, perIp: 30000, perIpRejected: 120 }),
++})) {
++  console.log(`[casino] Cyber Casino proxied at /casino -> ${process.env.CASINO_UPSTREAM}`);
++}
++
+ // Request body parser with scoped limits (2MB general, 25MB for assignments)
+ app.use(express.json({ limit: '2mb' }));
+ app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+diff --git a/src/components/common/Navbar.jsx b/src/components/common/Navbar.jsx
+index 139b40d..a1efa71 100644
+--- a/src/components/common/Navbar.jsx
++++ b/src/components/common/Navbar.jsx
+@@ -13,12 +13,17 @@ import {
+   X,
+   ArrowRight,
+   Zap,
+-  Award
++  Award,
++  Dices
+ } from 'lucide-react';
+ import { useAuth } from '../../services/auth/authContext';
+ import SupportTicketModal from './SupportTicketModal';
+ import { getEcosystemLinks } from '../../utils/ecosystemLinks';
+ 
++// RedKross Cyber Casino (served by this server at /casino when CASINO_UPSTREAM is set).
++// Build with VITE_CASINO_URL=/casino/ to show the links; left empty, nothing changes.
++const CASINO_URL = import.meta.env.VITE_CASINO_URL || '';
++
+ /**
+  * RedKross Academy - Navigation Header
+  * Harmonized directly with the RedKross Foundation & Cybersecurity flagship navbars:
+@@ -217,6 +222,17 @@ export default function Navbar() {
+                   <span className="absolute -bottom-1 left-0 w-full h-[2px] bg-gradient-to-r from-[#FF7A00] to-[#FFA439] rounded-full shadow-[0_0_8px_rgba(255,122,0,0.8)]" />
+                 )}
+               </Link>
++
++              {currentUser && CASINO_URL && (
++                <a
++                  href={CASINO_URL}
++                  className="text-xs font-mono font-bold transition-colors duration-200 relative py-1 whitespace-nowrap flex items-center gap-1.5 text-[#FFA439] hover:text-white"
++                  title="Play skill-based security games with your Academy tokens"
++                >
++                  <Dices className="w-3.5 h-3.5" />
++                  Cyber Casino
++                </a>
++              )}
+             </nav>
+ 
+             {/* Right Action & Auth Elements */}
+@@ -335,8 +351,17 @@ export default function Navbar() {
+                           className="flex items-center gap-2 px-4 py-2 text-slate-300 hover:text-[#FFA439] hover:bg-[#1B2530] transition-colors"
+                         >
+                           <Coins className="w-4 h-4 text-[#FFA439]" />
+-                          <span>Token Ledger</span>
++                          <span>Token Wallet &amp; Store</span>
+                         </Link>
++                        {CASINO_URL && (
++                          <a
++                            href={CASINO_URL}
++                            className="flex items-center gap-2 px-4 py-2 text-slate-300 hover:text-[#FFA439] hover:bg-[#1B2530] transition-colors"
++                          >
++                            <Dices className="w-4 h-4 text-[#FFA439]" />
++                            <span>Cyber Casino</span>
++                          </a>
++                        )}
+                       </div>
+ 
+                       <div className="py-1">
+@@ -416,6 +441,12 @@ export default function Navbar() {
+                 >
+                   Verify Credential
+                 </Link>
++                {currentUser && CASINO_URL && (
++                  <a href={CASINO_URL} className="px-3 py-2 rounded-lg transition-colors text-[#FFA439] hover:bg-[#1B2530] flex items-center gap-2">
++                    <Dices className="w-4 h-4" />
++                    Cyber Casino
++                  </a>
++                )}
+               </nav>
+             </div>
+           </div>
+diff --git a/src/components/courses/CourseAccess.jsx b/src/components/courses/CourseAccess.jsx
+index 95d7814..b82c6e1 100644
+--- a/src/components/courses/CourseAccess.jsx
++++ b/src/components/courses/CourseAccess.jsx
+@@ -1,22 +1,31 @@
+ import React, { useEffect, useState } from 'react';
+ import { useNavigate } from 'react-router-dom';
+-import { Gift, Loader2, Lock, Clock } from 'lucide-react';
++import { Gift, Loader2, Lock, Clock, Coins } from 'lucide-react';
+ import { apiClient } from '../../services/apiClient';
+ import { useAuth } from '../../services/auth/authContext';
+ 
++/** Tokens that unlock a course: only published, paid courses can be bought with tokens. */
++export function tokenPriceFor(setting) {
++  if (!setting || setting.visibility !== 'PUBLISHED' || !(setting.price_inr > 0)) return 0;
++  return Number(setting.token_price || 0);
++}
++
++const newRequestId = () =>
++  (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`);
++
+ /**
+  * Course availability from the server: visibility, price and whether the signed-in
+  * student has it unlocked (batch bundle, code or admin grant).
+  */
+ export function useCourseAvailability(courseId) {
+   const { currentUser } = useAuth();
+-  const [state, setState] = useState({ loading: true, visibility: 'PUBLISHED', price_inr: 0, unlocked: false });
++  const [state, setState] = useState({ loading: true, visibility: 'PUBLISHED', price_inr: 0, token_price: 0, unlocked: false });
+   useEffect(() => {
+     if (!courseId) return undefined;
+     let alive = true;
+     apiClient.getCatalogAccess({ fresh: true }).then((d) => {
+       if (!alive) return;
+-      const s = d.settings?.[courseId] || { visibility: courseId.startsWith('crs_psych_') ? 'COMING_SOON' : 'PUBLISHED', price_inr: 0 };
++      const s = d.settings?.[courseId] || { visibility: courseId.startsWith('crs_psych_') ? 'COMING_SOON' : 'PUBLISHED', price_inr: 0, token_price: 0 };
+       const unlocked = Boolean(d.is_admin) || (d.unlocked_course_ids || []).includes(courseId);
+       setState({ loading: false, ...s, unlocked });
+     });
+@@ -34,6 +43,7 @@ export function useCourseAvailability(courseId) {
+ export function priceLabel(a) {
+   if (a.comingSoon) return 'Coming soon';
+   if (a.unlocked) return 'Unlocked for you';
++  if (tokenPriceFor(a) > 0) return `₹${Number(a.price_inr).toLocaleString('en-IN')} or ${a.token_price} tokens`;
+   if (a.price_inr > 0) return `₹${Number(a.price_inr).toLocaleString('en-IN')}`;
+   return 'Free';
+ }
+@@ -48,16 +58,39 @@ export function AccessCodeModal({ open, onClose, course, priceInr = 0, onUnlocke
+   const [code, setCode] = useState('');
+   const [busy, setBusy] = useState(false);
+   const [msg, setMsg] = useState(null); // { kind: 'error'|'ok'|'info', text }
++  const [tokenPrice, setTokenPrice] = useState(0);
++  const [requestId, setRequestId] = useState(() => newRequestId());
+ 
+   useEffect(() => {
+     if (open) {
+       setCode('');
+       setMsg(null);
++      setRequestId(newRequestId());
++      apiClient.getCatalogAccess().then((d) => setTokenPrice(tokenPriceFor(d.settings?.[course?.id])));
+     }
+-  }, [open]);
++  }, [open, course?.id]);
+ 
+   if (!open) return null;
+ 
++  const unlockWithTokens = async () => {
++    if (!currentUser) {
++      navigate('/login', { state: { from: { pathname: window.location.pathname } } });
++      return;
++    }
++    setBusy(true);
++    setMsg(null);
++    const res = await apiClient.unlockCourseWithTokens(course.id, requestId);
++    setBusy(false);
++    apiClient.clearCatalogCache();
++    if (res.ok) {
++      setMsg({ kind: 'ok', text: `Unlocked with ${res.data.spent} Academy tokens! Opening your course…` });
++      onUnlocked?.();
++      setTimeout(() => navigate(`/student/course/${course.id}`), 900);
++    } else {
++      setMsg({ kind: 'error', text: res.data?.error || 'The course could not be unlocked with tokens.' });
++    }
++  };
++
+   const submit = async (e) => {
+     e.preventDefault();
+     if (!currentUser) {
+@@ -100,8 +133,25 @@ export function AccessCodeModal({ open, onClose, course, priceInr = 0, onUnlocke
+           <Gift className="w-5 h-5 text-[#FF7A00]" />
+           <span>Apply an access code</span>
+         </h3>
++        {tokenPrice > 0 && (
++          <div className="rounded-xl border border-[#FF7A00]/40 bg-[#FF7A00]/10 p-4 space-y-2">
++            <p className="text-sm text-white font-semibold flex items-center gap-2">
++              <Coins className="w-4 h-4 text-[#FFA439]" /> Unlock with {tokenPrice.toLocaleString()} Academy tokens
++            </p>
++            <p className="text-xs text-slate-300">Tokens you earned by learning (or transferred from the Cyber Casino).</p>
++            <button
++              type="button"
++              onClick={unlockWithTokens}
++              disabled={busy}
++              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-[#FF7A00] to-[#E56A00] text-black font-bold text-sm cursor-pointer hover:brightness-110 disabled:opacity-50"
++            >
++              {busy && <Loader2 className="w-4 h-4 animate-spin" />}
++              {currentUser ? `Spend ${tokenPrice.toLocaleString()} tokens` : 'Sign in to use tokens'}
++            </button>
++          </div>
++        )}
+         <p className="text-sm text-slate-300 leading-relaxed">
+-          Enter the scholarship, batch or discount code you received from RedKross Academy or your college.
++          {tokenPrice > 0 ? 'Or enter' : 'Enter'} the scholarship, batch or discount code you received from RedKross Academy or your college.
+         </p>
+         <form onSubmit={submit} className="space-y-4">
+           <input
+@@ -161,7 +211,9 @@ export function AccessNotice({ availability }) {
+     return (
+       <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-sm text-amber-100">
+         <Lock className="w-4 h-4 mt-0.5 shrink-0" />
+-        {availability.price_inr > 0
++        {tokenPriceFor(availability) > 0
++          ? `Unlock this course with ${availability.token_price.toLocaleString()} Academy tokens, or use an access code from the academy or your college.`
++          : availability.price_inr > 0
+           ? 'This course needs an access code from the academy or your college (online payment opens soon).'
+           : 'This course is available to invited batches. Use the access code or link you received.'}
+       </div>
+diff --git a/src/pages/admin/console/ManagePages.jsx b/src/pages/admin/console/ManagePages.jsx
+index dc26507..76e527e 100644
+--- a/src/pages/admin/console/ManagePages.jsx
++++ b/src/pages/admin/console/ManagePages.jsx
+@@ -69,6 +69,7 @@ export function CoursesPage() {
+             },
+             { key: 'visibility', label: 'Catalog', render: (c) => <Badge color={VIS[c.visibility][0]}>{VIS[c.visibility][1]}</Badge> },
+             { key: 'price_inr', label: 'Price', render: (c) => inr(c.price_inr) },
++            { key: 'token_price', label: 'Tokens', className: 'tabular-nums', render: (c) => (c.token_price > 0 ? c.token_price.toLocaleString() : '—') },
+             { key: 'enrolments', label: 'Enrolled', className: 'tabular-nums' },
+             { key: 'certificates', label: 'Certified', className: 'tabular-nums' },
+           ]}
+@@ -87,7 +88,11 @@ export function CoursesPage() {
+               busy={busy}
+               onClick={async () => {
+                 setBusy(true);
+-                const res = await run('course_update', { course_id: edit.id, visibility: edit.visibility, price_inr: Number(edit.price_inr) || 0 }, { success: 'Course saved' });
++                const res = await run(
++                  'course_update',
++                  { course_id: edit.id, visibility: edit.visibility, price_inr: Number(edit.price_inr) || 0, token_price: Number(edit.token_price) || 0 },
++                  { success: 'Course saved' }
++                );
+                 setBusy(false);
+                 if (res.ok) {
+                   setEdit(null);
+@@ -122,6 +127,12 @@ export function CoursesPage() {
+             <Field label="Price (₹)" hint="0 = free. A priced course is locked until a free code, a batch or an admin unlocks it (online payment is not live yet). Enrolled students keep access.">
+               <Input type="number" min={0} value={edit.price_inr} onChange={(e) => setEdit((x) => ({ ...x, price_inr: e.target.value }))} />
+             </Field>
++            <Field
++              label="Token price (Academy tokens)"
++              hint="0 = not sold for tokens. Students can unlock a Published, priced course in the Token Store with this many Academy tokens (learning rewards, plus Cyber Casino winnings transferred at 60%)."
++            >
++              <Input type="number" min={0} value={edit.token_price ?? 0} onChange={(e) => setEdit((x) => ({ ...x, token_price: e.target.value }))} />
++            </Field>
+           </div>
+         )}
+       </Modal>
+diff --git a/src/pages/student/TokenWalletPage.jsx b/src/pages/student/TokenWalletPage.jsx
+index ee8b690..ad7a1ad 100644
+--- a/src/pages/student/TokenWalletPage.jsx
++++ b/src/pages/student/TokenWalletPage.jsx
+@@ -1,31 +1,46 @@
+-import React, { useState, useEffect } from 'react';
++import React, { useCallback, useEffect, useState } from 'react';
+ import { Link } from 'react-router-dom';
+-import { Coins, ArrowUpRight, ArrowDownLeft, Shield, Sparkles, Award, Lock, CheckCircle2, ChevronLeft, Gift } from 'lucide-react';
++import { Coins, ChevronLeft, GraduationCap, Dices, ShoppingBag, Loader2, CheckCircle2, Lock, ArrowRight, AlertCircle } from 'lucide-react';
+ import { useAuth } from '../../services/auth/authContext';
+-import { mockEngine } from '../../services/db/mockEngine';
++import { apiClient } from '../../services/apiClient';
+ 
+-export default function TokenWalletPage() {
+-  const { currentUser, tokenBalance, refreshBalance } = useAuth();
+-  const [redemptionSuccess, setRedemptionSuccess] = useState(null);
+-  const [transactions, setTransactions] = useState([]);
+-
+-  const loadTransactions = () => {
+-    if (!currentUser) return;
+-    const txs = mockEngine.getTokenTransactions(currentUser.id);
+-    setTransactions(txs);
+-  };
++// Shown only when the Cyber Casino is deployed (VITE_CASINO_URL=/casino/).
++const CASINO_URL = import.meta.env.VITE_CASINO_URL || '';
+ 
+-  useEffect(() => {
+-    loadTransactions();
++const TYPE_LABEL = {
++  welcome_grant: 'Welcome grant',
++  assessment_bounty: 'Quiz bounty',
++  enrolment_bonus: 'Enrolment bonus',
++  academy_purchase: 'Token Store',
++  casino_stake: 'Cyber Casino bet',
++  casino_payout: 'Cyber Casino payout',
++  casino_refund: 'Cyber Casino refund',
++  transfer_out_casino: 'Casino transfer (sent)',
++  transfer_in_academy: 'Casino transfer (received)',
++};
++
++const newRequestId = () =>
++  (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`);
+ 
+-    const unsubscribe = mockEngine.subscribe((event) => {
+-      if (event.type === 'TOKEN_MUTATED' || event.type === 'DB_MUTATED') {
+-        loadTransactions();
+-      }
+-    });
++export default function TokenWalletPage() {
++  const { currentUser, refreshBalance } = useAuth();
++  const [wallet, setWallet] = useState(null);
++  const [error, setError] = useState(null);
++  const [notice, setNotice] = useState(null);
++
++  const load = useCallback(async () => {
++    const res = await apiClient.getTokenStore();
++    if (res.ok) {
++      setWallet(res.data);
++      setError(null);
++    } else {
++      setError(res.data?.error || 'Your wallet could not be loaded. Please try again.');
++    }
++  }, []);
+ 
+-    return () => unsubscribe();
+-  }, [currentUser?.id]);
++  useEffect(() => {
++    if (currentUser) load();
++  }, [currentUser?.id, load]);
+ 
+   if (!currentUser) {
+     return (
+@@ -35,47 +50,16 @@ export default function TokenWalletPage() {
+     );
+   }
+ 
+-  const totalEarned = transactions
+-    .filter((tx) => tx.amount > 0)
+-    .reduce((sum, tx) => sum + tx.amount, 0);
+-
+-  const totalPenalties = Math.abs(
+-    transactions
+-      .filter((tx) => tx.amount < 0)
+-      .reduce((sum, tx) => sum + tx.amount, 0)
+-  );
+-
+-  const handleRedeemVoucher = (voucherName, cost) => {
+-    if (tokenBalance < cost) {
+-      alert(`Insufficient token balance. You need ${cost} tokens.`);
+-      return;
+-    }
+-
+-    const db = mockEngine.getDb();
+-    db.reward_ledger.push({
+-      id: `tx_${Date.now()}_redeem`,
+-      user_id: currentUser.id,
+-      amount: -cost,
+-      type: 'reward_redemption',
+-      description: `Redeemed: ${voucherName}`,
+-      idempotency_key: `idemp_redeem_${Date.now()}`,
+-      created_at: new Date().toISOString(),
+-    });
+-    mockEngine.saveDb(db);
+-    refreshBalance();
+-    setRedemptionSuccess(`Successfully redeemed ${voucherName}! Check your email for entitlement confirmation.`);
+-    setTimeout(() => setRedemptionSuccess(null), 4000);
++  const onUnlocked = async (course, data) => {
++    setNotice({ course, text: `${course.title} is unlocked: ${data.spent} Academy tokens spent.` });
++    await Promise.all([load(), refreshBalance?.()]);
+   };
+ 
+   return (
+     <div className="min-h-screen bg-transparent py-12">
+       <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 space-y-10">
+-        {/* Header Breadcrumb */}
+         <div className="flex items-center justify-between pb-4 border-b border-surface-border">
+-          <Link
+-            to="/student"
+-            className="flex items-center space-x-1.5 text-xs font-mono text-slate-400 hover:text-[#071018] transition-colors"
+-          >
++          <Link to="/student" className="flex items-center space-x-1.5 text-xs font-mono text-slate-400 hover:text-white transition-colors">
+             <ChevronLeft className="w-4 h-4" />
+             <span>Return to Dashboard</span>
+           </Link>
+@@ -84,155 +68,232 @@ export default function TokenWalletPage() {
+           </div>
+         </div>
+ 
+-        {/* Wallet Overview Hero */}
+-        <div className="ultra-glass-panel rounded-2xl p-8 shadow-2xl relative overflow-hidden shimmer-lr animate-slide-left">
+-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-6 relative z-10">
+-            <div className="space-y-2">
+-              <div className="flex items-center space-x-2 text-xs font-mono text-[#FF7A00]">
+-                <Coins className="w-4 h-4 animate-pulse" />
+-                <span>NON-MONETARY REWARDS LEDGER (PRD SECTION 8)</span>
+-              </div>
+-              <div className="text-4xl sm:text-5xl font-extrabold text-white font-mono tracking-tight tabular-nums flex items-baseline space-x-3">
+-                <span>{tokenBalance}</span>
+-                <span className="text-lg text-[#FF7A00] font-sans font-bold">RedKross Tokens</span>
+-              </div>
+-              <p className="text-xs text-slate-300 max-w-md">
+-                Tokens are earned strictly through continuous study, milestone progress, and passing evaluations. They cannot be transferred, sold, or converted into real currency.
+-              </p>
+-            </div>
+-
+-            {/* Metrics */}
+-            <div className="flex sm:flex-col gap-3 min-w-[180px]">
+-              <div className="p-3 rounded-xl ultra-glass-card text-xs font-mono">
+-                <div className="text-[10px] text-slate-400 uppercase">Total Earned</div>
+-                <div className="text-sm font-bold text-[#FFA439]">+{totalEarned} Tokens</div>
+-              </div>
+-              <div className="p-3 rounded-xl ultra-glass-card text-xs font-mono">
+-                <div className="text-[10px] text-slate-400 uppercase">Proctoring Penalties</div>
+-                <div className="text-sm font-bold text-rose-400">-{totalPenalties} Tokens</div>
+-              </div>
+-            </div>
++        {error && (
++          <div className="p-4 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-200 text-sm flex items-center gap-2">
++            <AlertCircle className="w-4 h-4 shrink-0" /> {error}
+           </div>
+-        </div>
++        )}
+ 
+-        {redemptionSuccess && (
+-          <div className="p-4 rounded-xl bg-[#1A1208] border border-[#FF7A00]/40 text-[#FFA439] text-xs font-semibold flex items-center space-x-2 animate-slide-left">
+-            <CheckCircle2 className="w-4 h-4 text-[#FFA439] flex-shrink-0" />
+-            <span>{redemptionSuccess}</span>
++        {!wallet && !error && (
++          <div className="py-16 flex justify-center text-slate-400">
++            <Loader2 className="w-6 h-6 animate-spin" />
+           </div>
+         )}
+ 
+-        {/* Two-Column Grid: Transaction Ledger & Redemption Catalog */}
+-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 animate-slide-left stagger-1">
+-          {/* Transaction Ledger (Left 2 Columns) */}
+-          <div className="lg:col-span-2 space-y-4">
+-            <div className="flex items-center justify-between">
+-              <h2 className="text-lg font-bold text-white flex items-center space-x-2">
+-                <Coins className="w-4 h-4 text-[#FF7A00]" />
+-                <span>Append-Only Ledger History</span>
+-              </h2>
+-              <span className="text-xs font-mono text-slate-400">{transactions.length} Records</span>
++        {wallet && (
++          <>
++            {/* Balance */}
++            <div className="ultra-glass-panel rounded-2xl p-8 shadow-2xl relative overflow-hidden shimmer-lr animate-slide-left">
++              <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 relative z-10">
++                <div className="space-y-2">
++                  <div className="flex items-center space-x-2 text-xs font-mono text-[#FF7A00]">
++                    <Coins className="w-4 h-4" />
++                    <span>REDKROSS TOKEN WALLET</span>
++                  </div>
++                  <div className="text-4xl sm:text-5xl font-extrabold text-white font-mono tracking-tight tabular-nums flex items-baseline space-x-3">
++                    <span>{wallet.balance.toLocaleString()}</span>
++                    <span className="text-lg text-[#FF7A00] font-sans font-bold">RedKross Tokens</span>
++                  </div>
++                  <p className="text-xs text-slate-300 max-w-md">
++                    Earned by learning. Save them for courses in the Token Store below{CASINO_URL ? ', or play them at the Cyber Casino' : ''}.
++                    Tokens have no cash value and cannot be sold or sent to other students.
++                  </p>
++                </div>
++                <div className="grid grid-cols-2 gap-3 min-w-[260px]">
++                  <Metric icon={GraduationCap} label="Academy tokens" value={wallet.academy_tokens} tone="text-[#FFA439]" hint="Spendable in the Token Store" />
++                  <Metric icon={Dices} label="Casino winnings" value={wallet.casino_winnings} tone="text-violet-300" hint="Transfer from the casino wallet" />
++                </div>
++              </div>
+             </div>
+ 
+-            <div className="ultra-glass-panel rounded-2xl overflow-hidden shadow-lg">
+-              <div className="divide-y divide-[#263440]/60">
+-                {transactions.map((tx) => {
+-                  const isPositive = tx.amount > 0;
+-                  return (
+-                    <div key={tx.id} className="p-4 flex items-center justify-between text-xs hover:bg-white/[0.02] transition-colors">
+-                      <div className="space-y-1 max-w-sm sm:max-w-md">
+-                        <div className="font-semibold text-white flex items-center space-x-2">
+-                          <span>{tx.description}</span>
+-                        </div>
+-                        <div className="text-[10px] font-mono text-slate-400 flex items-center space-x-2 truncate">
+-                          <span>{new Date(tx.created_at).toLocaleString()}</span>
+-                          <span>•</span>
+-                          <span className="text-slate-500 truncate">{tx.idempotency_key}</span>
+-                        </div>
+-                      </div>
++            {notice && (
++              <div className="p-4 rounded-xl bg-[#1A1208] border border-[#FF7A00]/40 text-[#FFA439] text-sm font-semibold flex flex-wrap items-center gap-3 animate-slide-left">
++                <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
++                <span className="flex-1">{notice.text}</span>
++                <Link to={`/student/course/${notice.course.id}`} className="inline-flex items-center gap-1 text-white hover:underline">
++                  Open the course <ArrowRight className="w-4 h-4" />
++                </Link>
++              </div>
++            )}
+ 
+-                      <div className="text-right flex-shrink-0">
+-                        <span
+-                          className={`text-sm font-bold font-mono tabular-nums ${
+-                            isPositive ? 'text-[#FFA439]' : 'text-rose-400'
+-                          }`}
+-                        >
+-                          {isPositive ? `+${tx.amount}` : tx.amount} Tokens
+-                        </span>
+-                      </div>
++            <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 animate-slide-left stagger-1">
++              {/* Token Store */}
++              <div className="lg:col-span-2 space-y-4">
++                <h2 className="text-lg font-bold text-white flex items-center space-x-2">
++                  <ShoppingBag className="w-4 h-4 text-[#FF7A00]" />
++                  <span>Token Store</span>
++                </h2>
++                <div className="space-y-3">
++                  {wallet.store?.courses?.length ? (
++                    wallet.store.courses.map((course) => (
++                      <StoreCourse key={course.id} course={course} academyTokens={wallet.academy_tokens} onUnlocked={onUnlocked} />
++                    ))
++                  ) : (
++                    <div className="p-6 rounded-xl bg-surface-card border border-surface-border text-sm text-slate-400">
++                      No courses are open for tokens yet. Keep saving: your tokens stay in your wallet until you use them.
+                     </div>
+-                  );
+-                })}
+-
+-                {transactions.length === 0 && (
+-                  <div className="p-8 text-center text-xs text-slate-400">No token transactions recorded yet.</div>
++                  )}
++                </div>
++                {wallet.casino_winnings > 0 && (
++                  <p className="text-xs text-slate-400">
++                    You have {wallet.casino_winnings.toLocaleString()} casino winnings. Only Academy tokens buy courses: transfer
++                    winnings from the Cyber Casino wallet first (the Academy receives 60%).
++                  </p>
+                 )}
+               </div>
+-            </div>
+-          </div>
+ 
+-          {/* Redemption Shop (Right Column) */}
+-          <div className="space-y-4">
+-            <h2 className="text-lg font-bold text-white flex items-center space-x-2">
+-              <Gift className="w-4 h-4 text-[#FF7A00]" />
+-              <span>Token Rewards Shop</span>
+-            </h2>
+-
+-            <div className="space-y-3">
+-              <div className="p-4 rounded-xl bg-surface-card border border-surface-border space-y-2">
+-                <div className="flex items-center justify-between text-xs font-bold text-white">
+-                  <span>50% Certification Voucher</span>
+-                  <span className="text-[#FF7A00] font-mono">200 Tokens</span>
++              {/* Cyber Casino */}
++              <div className="space-y-4">
++                <h2 className="text-lg font-bold text-white flex items-center space-x-2">
++                  <Dices className="w-4 h-4 text-[#FF7A00]" />
++                  <span>Cyber Casino</span>
++                </h2>
++                <div className="p-5 rounded-xl bg-surface-card border border-[#FF7A00]/30 space-y-3 text-sm text-slate-300">
++                  <p>
++                    18 skill games built on what you learn here: ciphers, ports, phishing, logs, ATT&amp;CK and more. Bet tokens on your
++                    own answers; payouts depend only on skill.
++                  </p>
++                  <ul className="text-xs text-slate-400 space-y-1 list-disc pl-4">
++                    <li>Same account and the same wallet as the Academy.</li>
++                    <li>Losses come out of Academy tokens first.</li>
++                    <li>Winnings reach the Academy through a transfer (60% received).</li>
++                  </ul>
++                  {CASINO_URL ? (
++                    <a
++                      href={CASINO_URL}
++                      className="flex w-full items-center justify-center gap-2 py-2.5 rounded-xl bg-gradient-to-r from-[#FF7A00] to-[#E56A00] text-black font-bold text-sm hover:brightness-110"
++                    >
++                      <Dices className="w-4 h-4" /> Enter the Cyber Casino
++                    </a>
++                  ) : (
++                    <p className="text-xs text-slate-500">Opening soon.</p>
++                  )}
+                 </div>
+-                <p className="text-[11px] text-slate-400 leading-snug">
+-                  Apply a 50% discount towards any verified certification final exam.
+-                </p>
+-                <button
+-                  onClick={() => handleRedeemVoucher('50% Certification Discount Voucher', 200)}
+-                  disabled={tokenBalance < 200}
+-                  className="w-full py-2 rounded-lg bg-surface-100 hover:bg-[#FF7A00] hover:text-[#071018] disabled:opacity-40 text-xs font-semibold text-slate-300 transition-colors"
+-                >
+-                  Redeem Voucher
+-                </button>
+               </div>
++            </div>
+ 
+-              <div className="p-4 rounded-xl bg-surface-card border border-surface-border space-y-2">
+-                <div className="flex items-center justify-between text-xs font-bold text-white">
+-                  <span>Advanced Threat Lab Manual</span>
+-                  <span className="text-[#FF7A00] font-mono">150 Tokens</span>
+-                </div>
+-                <p className="text-[11px] text-slate-400 leading-snug">
+-                  Unlock the 80-page deep-dive incident responder malware analysis runbook.
+-                </p>
+-                <button
+-                  onClick={() => handleRedeemVoucher('Advanced Threat Lab Manual (PDF)', 150)}
+-                  disabled={tokenBalance < 150}
+-                  className="w-full py-2 rounded-lg bg-surface-100 hover:bg-[#FF7A00] hover:text-[#071018] disabled:opacity-40 text-xs font-semibold text-slate-300 transition-colors"
+-                >
+-                  Unlock Runbook
+-                </button>
++            {/* Ledger */}
++            <div className="space-y-4">
++              <div className="flex items-center justify-between">
++                <h2 className="text-lg font-bold text-white flex items-center space-x-2">
++                  <Coins className="w-4 h-4 text-[#FF7A00]" />
++                  <span>Ledger</span>
++                </h2>
++                <span className="text-xs font-mono text-slate-400">{wallet.transactions.length} records</span>
+               </div>
+-
+-              <div className="p-4 rounded-xl bg-surface-card border border-surface-border space-y-2">
+-                <div className="flex items-center justify-between text-xs font-bold text-white">
+-                  <span>RedKross Verified Badge Flair</span>
+-                  <span className="text-[#FF7A00] font-mono">100 Tokens</span>
++              <div className="ultra-glass-panel rounded-2xl overflow-hidden shadow-lg">
++                <div className="divide-y divide-[#263440]/60">
++                  {wallet.transactions.map((tx) => (
++                    <div key={tx.id} className="p-4 flex items-center justify-between gap-4 text-xs hover:bg-white/[0.02] transition-colors">
++                      <div className="space-y-1 min-w-0">
++                        <div className="font-semibold text-white truncate">{tx.description || TYPE_LABEL[tx.transaction_type] || tx.transaction_type}</div>
++                        <div className="text-[10px] font-mono text-slate-400 flex items-center gap-2">
++                          <span>{new Date(tx.created_at).toLocaleString()}</span>
++                          <span>•</span>
++                          <span>{TYPE_LABEL[tx.transaction_type] || tx.transaction_type}</span>
++                        </div>
++                      </div>
++                      <span className={`text-sm font-bold font-mono tabular-nums shrink-0 ${tx.amount > 0 ? 'text-[#FFA439]' : 'text-rose-400'}`}>
++                        {tx.amount > 0 ? `+${tx.amount}` : tx.amount}
++                      </span>
++                    </div>
++                  ))}
++                  {wallet.transactions.length === 0 && (
++                    <div className="p-8 text-center text-xs text-slate-400">No token transactions recorded yet.</div>
++                  )}
+                 </div>
+-                <p className="text-[11px] text-slate-400 leading-snug">
+-                  Display an illuminated gold defender shield badge on your public student profile.
+-                </p>
+-                <button
+-                  onClick={() => handleRedeemVoucher('Verified Badge Flair', 100)}
+-                  disabled={tokenBalance < 100}
+-                  className="w-full py-2 rounded-lg bg-surface-100 hover:bg-[#FF7A00] hover:text-[#071018] disabled:opacity-40 text-xs font-semibold text-slate-300 transition-colors"
+-                >
+-                  Equip Badge Flair
+-                </button>
+               </div>
+             </div>
++          </>
++        )}
++      </div>
++    </div>
++  );
++}
++
++function Metric({ icon: Icon, label, value, tone, hint }) {
++  return (
++    <div className="p-3 rounded-xl ultra-glass-card text-xs font-mono">
++      <div className="text-[10px] text-slate-400 uppercase flex items-center gap-1">
++        <Icon className="w-3 h-3" /> {label}
++      </div>
++      <div className={`text-lg font-bold tabular-nums ${tone}`}>{Number(value || 0).toLocaleString()}</div>
++      <div className="text-[10px] text-slate-500 font-sans">{hint}</div>
++    </div>
++  );
++}
++
++/** One Token Store course: two-step confirm, then a server-side purchase. */
++function StoreCourse({ course, academyTokens, onUnlocked }) {
++  const [confirming, setConfirming] = useState(false);
++  const [busy, setBusy] = useState(false);
++  const [err, setErr] = useState(null);
++  const [requestId, setRequestId] = useState(newRequestId);
++  const short = Math.max(0, course.token_price - academyTokens);
++
++  const buy = async () => {
++    setBusy(true);
++    setErr(null);
++    const res = await apiClient.unlockCourseWithTokens(course.id, requestId);
++    setBusy(false);
++    setConfirming(false);
++    if (res.ok) {
++      setRequestId(newRequestId());
++      apiClient.clearCatalogCache?.();
++      await onUnlocked(course, res.data);
++    } else {
++      setErr(res.data?.error || 'The course could not be unlocked. Please try again.');
++    }
++  };
++
++  return (
++    <div className="p-4 rounded-xl bg-surface-card border border-surface-border space-y-2">
++      <div className="flex flex-wrap items-center justify-between gap-3">
++        <div className="min-w-0">
++          <div className="text-sm font-bold text-white truncate">
++            {course.code && <span className="text-slate-500 mr-1.5">{course.code}</span>}
++            {course.title}
+           </div>
++          {course.price_inr > 0 && (
++            <div className="text-[11px] text-slate-400">or ₹{course.price_inr.toLocaleString('en-IN')} / access code</div>
++          )}
++        </div>
++        <div className="flex items-center gap-2 shrink-0">
++          <span className="text-[#FF7A00] font-mono font-bold text-sm">{course.token_price.toLocaleString()} tokens</span>
++          {course.unlocked ? (
++            <Link to={`/student/course/${course.id}`} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-500/15 text-emerald-300 text-xs font-semibold">
++              <CheckCircle2 className="w-3.5 h-3.5" /> Yours
++            </Link>
++          ) : short > 0 ? (
++            <span className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-surface-100 text-slate-400 text-xs" title="Academy tokens needed">
++              <Lock className="w-3.5 h-3.5" /> {short.toLocaleString()} more
++            </span>
++          ) : confirming ? (
++            <>
++              <button type="button" onClick={() => setConfirming(false)} className="px-3 py-1.5 rounded-lg border border-white/20 text-xs text-slate-300 hover:text-white">
++                Cancel
++              </button>
++              <button
++                type="button"
++                onClick={buy}
++                disabled={busy}
++                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#FF7A00] to-[#E56A00] text-black text-xs font-bold disabled:opacity-50"
++              >
++                {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />} Spend {course.token_price.toLocaleString()}
++              </button>
++            </>
++          ) : (
++            <button
++              type="button"
++              onClick={() => setConfirming(true)}
++              className="px-3 py-1.5 rounded-lg bg-surface-100 hover:bg-[#FF7A00] hover:text-[#071018] text-xs font-semibold text-slate-200 transition-colors"
++            >
++              Unlock
++            </button>
++          )}
+         </div>
+       </div>
++      {err && <p className="text-xs text-rose-300">{err}</p>}
+     </div>
+   );
+ }
+diff --git a/src/services/apiClient.js b/src/services/apiClient.js
+index c7a880f..5f309ea 100644
+--- a/src/services/apiClient.js
++++ b/src/services/apiClient.js
+@@ -118,6 +118,14 @@ export const apiClient = {
+   withdrawNameChange() {
+     return this.request('/profile', { method: 'DELETE', body: { action: 'name_request' } });
+   },
++  /** Wallet + Token Store (courses an admin has priced in tokens). Shared with the Cyber Casino. */
++  getTokenStore() {
++    return this.request('/wallet', { query: { include: 'store' }, bypassDedupe: true });
++  },
++  /** Spends Academy tokens on a course. requestId makes a retried click safe. */
++  unlockCourseWithTokens(courseId, requestId) {
++    return this.request('/wallet', { method: 'POST', body: { action: 'unlock_course', course_id: courseId, request_id: requestId } });
++  },
+   previewCode(code, courseId) {
+     return this.request('/redeem', { query: courseId ? { code, course_id: courseId } : { code } });
+   },
+diff --git a/tests/api_token_store.test.mjs b/tests/api_token_store.test.mjs
+new file mode 100644
+index 0000000..884e2f2
+--- /dev/null
++++ b/tests/api_token_store.test.mjs
+@@ -0,0 +1,153 @@
++/**
++ * API integration tests: the token wallet shared with the Cyber Casino, and the Token Store
++ * (unlocking a course with Academy tokens).
++ *
++ *   TEST_DATABASE_URL=postgresql://... node tests/api_token_store.test.mjs
++ *
++ * Needs scripts/schema.sql + scripts/migrations applied. Skips when TEST_DATABASE_URL is unset.
++ */
++if (!process.env.TEST_DATABASE_URL) {
++  console.log('SKIP token store tests: TEST_DATABASE_URL not set');
++  process.exit(0);
++}
++process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
++process.env.DB_ENGINE = 'pg';
++process.env.NODE_ENV = 'test';
++process.env.CREDENTIAL_SIGNING_SECRET = 'test-secret-'.padEnd(48, 'x');
++process.env.ADMIN_EMAILS = '';
++delete process.env.N8N_WEBHOOK_URL;
++delete process.env.RESEND_API_KEY;
++
++import fs from 'fs';
++const { sql } = await import('../api/_db.js');
++const { setTokenVerifier } = await import('../api/_auth.js');
++const { summarizeWallet } = await import('../api/_lib/tokens.js');
++const handlers = {};
++for (const name of ['auth', 'manage', 'catalog', 'wallet', 'enrol']) {
++  const importName = fs.existsSync(new URL(`../api/${name}.js`, import.meta.url)) ? name : `_${name}`;
++  handlers[name] = (await import(`../api/${importName}.js`)).default;
++}
++
++const RUN = Date.now().toString(36);
++const people = {
++  admin: { uid: `tadm${RUN}`, email: `tadmin.${RUN}@example.com`, email_verified: true, name: 'Token Admin' },
++  stu: { uid: `tstu${RUN}`, email: `tstu.${RUN}@example.com`, email_verified: true, name: 'Token Student' },
++};
++setTokenVerifier(async (token) => {
++  const who = token.replace(/^tok-/, '');
++  if (!people[who]) throw new Error('bad token');
++  return people[who];
++});
++
++let passed = 0;
++let failed = 0;
++function check(cond, label, extra) {
++  if (cond) {
++    passed++;
++    console.log(`[PASS] ${label}`);
++  } else {
++    failed++;
++    console.log(`[FAIL] ${label}`, extra !== undefined ? JSON.stringify(extra).slice(0, 400) : '');
++  }
++}
++
++async function call(name, { method = 'GET', token, query = {}, body } = {}) {
++  const headers = {};
++  if (token) headers.authorization = `Bearer tok-${token}`;
++  const res = {
++    statusCode: 200,
++    body: undefined,
++    headers: {},
++    setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
++    status(c) { this.statusCode = c; return this; },
++    json(d) { this.body = d; return this; },
++    send() { return this; },
++    end() { return this; },
++  };
++  await handlers[name]({ method, headers, query, body }, res);
++  return res;
++}
++const manage = (body) => call('manage', { method: 'POST', token: 'admin', body });
++const unlock = (courseId, requestId) =>
++  call('wallet', { method: 'POST', token: 'stu', body: { action: 'unlock_course', course_id: courseId, request_id: requestId } });
++
++const PAID = 'crs_cyber_websec_06';
++const FREE = 'crs_cyber_intro_01';
++
++for (const who of Object.keys(people)) await call('auth', { method: 'POST', token: who });
++const id = async (who) => (await sql`SELECT id FROM users WHERE email = ${people[who].email}`)[0].id;
++await sql`UPDATE users SET role = 'super_admin' WHERE id = ${await id('admin')}`;
++const stu = await id('stu');
++
++// ------------------------------------------------------------------ wallet split
++let r = await call('wallet', { token: 'stu' });
++check(r.statusCode === 200 && r.body.balance === 150 && r.body.academy_tokens === 150 && r.body.casino_winnings === 0,
++  'welcome grant: 150 Academy tokens, no casino winnings', r.body);
++
++// Casino play on the shared ledger: bet 40, won 100 -> 60 casino winnings.
++await sql`INSERT INTO reward_ledger (id, user_id, amount, transaction_type, description, idempotency_key, created_at) VALUES
++  (${`rw_t1_${RUN}`}, ${stu}, -40, 'casino_stake', 'Cipher Slots stake', ${`casino:stake:t${RUN}`}, NOW()),
++  (${`rw_t2_${RUN}`}, ${stu}, 100, 'casino_payout', 'Cipher Slots payout', ${`casino:payout:t${RUN}`}, NOW())`;
++r = await call('wallet', { token: 'stu' });
++check(r.body.balance === 210 && r.body.academy_tokens === 150 && r.body.casino_winnings === 60,
++  'casino winnings are reported separately from Academy tokens', r.body);
++check(r.body.store === undefined, 'store is only included when asked for');
++
++// ------------------------------------------------------------------ admin prices a course in tokens
++r = await manage({ action: 'course_update', course_id: PAID, visibility: 'PUBLISHED', price_inr: 1999, token_price: 200 });
++check(r.statusCode === 200, 'admin sets a token price', r.body);
++r = await call('catalog', { token: 'stu' });
++check(r.body.settings[PAID].token_price === 200 && r.body.settings[FREE].token_price === 0, 'catalog exposes token prices', r.body.settings?.[PAID]);
++r = await manage({ action: 'course_update', course_id: PAID, visibility: 'PUBLISHED', price_inr: 1999 });
++r = await call('catalog', { token: 'stu' });
++check(r.body.settings[PAID].token_price === 200, 'an update without token_price keeps the stored token price', r.body.settings?.[PAID]);
++r = await manage({ action: 'course_update', course_id: PAID, visibility: 'PUBLISHED', price_inr: 1999, token_price: -5 });
++check(r.statusCode === 400, 'negative token price rejected', r.statusCode);
++
++r = await call('wallet', { token: 'stu', query: { include: 'store' } });
++const offer = r.body.store?.courses?.find((c) => c.id === PAID);
++check(offer && offer.token_price === 200 && offer.unlocked === false, 'Token Store lists the course', r.body.store);
++check(!r.body.store.courses.some((c) => c.id === FREE), 'free courses are not sold for tokens');
++
++// ------------------------------------------------------------------ purchase rules
++r = await unlock(PAID, 'bad id!');
++check(r.statusCode === 400, 'invalid request id rejected', r.body);
++r = await unlock(FREE, `req-free-${RUN}`);
++check(r.statusCode === 400 && r.body.reason === 'NOT_FOR_TOKENS', 'free course cannot be bought', r.body);
++r = await unlock(PAID, `req-poor-${RUN}`);
++check(r.statusCode === 402 && r.body.reason === 'INSUFFICIENT_ACADEMY_TOKENS' && r.body.academy_tokens === 150,
++  'balance 210 but only 150 Academy tokens: casino winnings cannot buy a 200-token course', r.body);
++r = await call('enrol', { method: 'POST', token: 'stu', body: { course_id: PAID } });
++check(r.statusCode === 403 && r.body.reason === 'PAYMENT_REQUIRED', 'course still locked after a refused purchase', r.body);
++
++await manage({ action: 'course_update', course_id: PAID, visibility: 'PUBLISHED', price_inr: 1999, token_price: 120 });
++const reqId = `req-buy-${RUN}`;
++r = await unlock(PAID, reqId);
++check(r.statusCode === 200 && r.body.success && r.body.spent === 120, 'course unlocked with 120 Academy tokens', r.body);
++// 150 - 120 + 50 enrolment bonus = 80 Academy tokens; casino winnings untouched.
++check(r.body.academy_tokens === 80 && r.body.casino_winnings === 60 && r.body.balance === 140, 'wallet after purchase', r.body);
++
++const rows = await sql`SELECT amount, transaction_type FROM reward_ledger WHERE user_id = ${stu} AND transaction_type = 'academy_purchase'`;
++check(rows.length === 1 && rows[0].amount === -120, 'one academy_purchase ledger row', rows);
++const grant = await sql`SELECT source, source_ref, revoked_at FROM course_access WHERE user_id = ${stu} AND course_id = ${PAID}`;
++check(grant.length === 1 && grant[0].source === 'TOKENS' && grant[0].revoked_at === null, 'course_access grant with source TOKENS', grant);
++const enr = await sql`SELECT 1 FROM enrolments WHERE user_id = ${stu} AND course_id = ${PAID}`;
++check(enr.length === 1, 'student is enrolled');
++
++r = await unlock(PAID, reqId);
++check(r.statusCode === 409 && r.body.reason === 'ALREADY_UNLOCKED', 'retry / second purchase is refused', r.body);
++check((await sql`SELECT COUNT(*)::int AS n FROM reward_ledger WHERE user_id = ${stu} AND transaction_type = 'academy_purchase'`)[0].n === 1,
++  'no double charge');
++r = await call('catalog', { token: 'stu' });
++check(r.body.unlocked_course_ids.includes(PAID), 'catalog shows the course as unlocked');
++r = await call('wallet', { token: 'stu', query: { include: 'store' } });
++check(r.body.store.courses.find((c) => c.id === PAID)?.unlocked === true, 'store marks the course as yours');
++
++// ------------------------------------------------------------------ SQL and JS agree
++const all = await sql`SELECT amount, transaction_type AS type FROM reward_ledger WHERE user_id = ${stu}`;
++const fn = (await sql`SELECT rk_academy_tokens(${stu}) AS n`)[0].n;
++check(fn === summarizeWallet(all).academy_tokens && fn === 80, 'rk_academy_tokens() matches api/_lib/tokens.js', { fn });
++
++console.log(`\n--- TOKEN STORE TESTS: ${passed} PASSED, ${failed} FAILED ---`);
++if (sql.pool) await sql.pool.end();
++process.exit(failed ? 1 : 0);
